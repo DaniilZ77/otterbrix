@@ -103,7 +103,8 @@ TEST_CASE("services::index::on_horizon_advanced frees the agents of a reclaimed 
                                             kIndexOid,
                                             components::logical_plan::index_type::single,
                                             one_key(&resource),
-                                            std::pmr::set<std::uint64_t>(&resource))
+                                            std::pmr::set<std::uint64_t>(&resource),
+                                            {components::types::logical_type::BIGINT})
                       .contains_error());
     REQUIRE(live_index_agents() == agents_before + 1);
 
@@ -154,7 +155,8 @@ TEST_CASE("services::index::unregister_collection frees the agents of the table 
                                             kIndexOid,
                                             components::logical_plan::index_type::single,
                                             one_key(&resource),
-                                            std::pmr::set<std::uint64_t>(&resource))
+                                            std::pmr::set<std::uint64_t>(&resource),
+                                            {components::types::logical_type::BIGINT})
                       .contains_error());
     REQUIRE(live_index_agents() == agents_before + 1);
 

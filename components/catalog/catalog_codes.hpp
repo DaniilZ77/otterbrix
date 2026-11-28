@@ -22,6 +22,7 @@ namespace components::catalog {
         inline constexpr char multikey = 'm';  // B+tree
         inline constexpr char hashed = 'h';    // bitcask LSM + disk hash
         inline constexpr char wildcard = 'w';  // B+tree
+        inline constexpr char diskann = 'd';   // diskann
     }                                          // namespace indtype
 
     namespace contype {

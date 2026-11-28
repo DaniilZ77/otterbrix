@@ -1,7 +1,5 @@
 #pragma once
 
-// Shared by bitcask_index_agent_t and btree_index_agent_t; duplication beats the coupling a base would add.
-
 #include "index_types.hpp"
 
 #include <core/result_wrapper.hpp>
@@ -33,7 +31,8 @@
 
 namespace services::index {
 
-    struct index_agent_contract {
+    // Maintenance messages use the same positions for every backend. Only reads differ.
+    struct index_maintenance_contract {
         using session_id_t = components::session::session_id_t;
 
         template<typename T>
@@ -57,6 +56,25 @@ namespace services::index {
         unique_future<core::error_t> revert_inserts(session_id_t session, uint64_t txn_id);
         unique_future<core::error_t> revert_deletes(session_id_t session, uint64_t txn_id);
 
+        // Ordered behind this agent's pending writes; must report, or a checkpoint could truncate the WAL.
+        unique_future<core::error_t> force_flush(session_id_t session);
+
+        template<auto... Reads>
+        using with_reads = actor_zeta::dispatch_traits<&index_maintenance_contract::drop,
+                                                       &index_maintenance_contract::clear,
+                                                       &index_maintenance_contract::stage_inserts,
+                                                       &index_maintenance_contract::stage_deletes,
+                                                       &index_maintenance_contract::commit_inserts,
+                                                       &index_maintenance_contract::commit_deletes,
+                                                       &index_maintenance_contract::revert_inserts,
+                                                       &index_maintenance_contract::revert_deletes,
+                                                       &index_maintenance_contract::force_flush,
+                                                       Reads...>;
+        using dispatch_traits = with_reads<>;
+        index_maintenance_contract() = delete;
+    };
+
+    struct index_agent_contract : index_maintenance_contract {
         // One full reply, duplicates included, no cursor: merges committed rows with staged inserts minus deletes.
         // `hides_own_deletes` false: the staged deletes of `txn_id` stay in the reply, for a portal that sees its
         // transaction's writes as of its DECLARE; the table answers which of those rows it sees.
@@ -67,70 +85,95 @@ namespace services::index {
                   uint64_t txn_id,
                   bool hides_own_deletes);
 
-        // Ordered behind this agent's pending writes; must report, or a checkpoint could truncate the WAL.
-        unique_future<core::error_t> force_flush(session_id_t session);
+        using dispatch_traits = with_reads<&index_agent_contract::read_rows>;
+    };
 
-        // The order IS the message-id space: a method's position in this list. Reordering renumbers
-        // everything after it; change this list and both agent classes' `implements<>` lists together.
-        using dispatch_traits = actor_zeta::dispatch_traits<&index_agent_contract::drop,
-                                                            &index_agent_contract::clear,
-                                                            &index_agent_contract::stage_inserts,
-                                                            &index_agent_contract::stage_deletes,
-                                                            &index_agent_contract::commit_inserts,
-                                                            &index_agent_contract::commit_deletes,
-                                                            &index_agent_contract::revert_inserts,
-                                                            &index_agent_contract::revert_deletes,
-                                                            &index_agent_contract::read_rows,
-                                                            &index_agent_contract::force_flush>;
+    struct vector_index_agent_contract : index_maintenance_contract {
+        // Zero opens a search. A nonzero cursor resumes it and ignores the remaining arguments.
+        unique_future<core::result_wrapper_t<vector_search_batch_t>> knn_search(session_id_t session,
+                                                                                uint64_t cursor_id,
+                                                                                components::vector::vector_t query,
+                                                                                uint64_t txn_id,
+                                                                                bool hides_own_deletes);
+        unique_future<core::result_wrapper_t<vector_search_batch_t>> range_search(session_id_t session,
+                                                                                  components::vector::vector_t query,
+                                                                                  double radius,
+                                                                                  bool inclusive,
+                                                                                  uint64_t txn_id,
+                                                                                  bool hides_own_deletes);
+        unique_future<void> close_cursor(session_id_t session, uint64_t cursor_id);
 
-        index_agent_contract() = delete;
+        using dispatch_traits = with_reads<&vector_index_agent_contract::knn_search,
+                                           &vector_index_agent_contract::range_search,
+                                           &vector_index_agent_contract::close_cursor>;
     };
 
     // Checked at each class's definition (no base class exists); create() is excluded since its
     // factories' extra parameters are specialization, not drift.
     template<typename agent_t>
-    concept index_agent_impl =
+    concept index_maintenance_impl =
         !std::is_abstract_v<agent_t> &&
-        std::same_as<typename agent_t::dispatch_traits::contract_type, index_agent_contract> &&
         std::same_as<typename agent_t::agent_ptr_t, std::unique_ptr<agent_t, actor_zeta::pmr::deleter_t>> &&
         std::same_as<std::remove_cv_t<decltype(agent_t::index_type_v)>, components::logical_plan::index_type> &&
         std::same_as<std::remove_cv_t<decltype(agent_t::supports_ordered_probe_v)>, bool> &&
-        requires(agent_t & agent,
-                 index_agent_contract::session_id_t session,
+        requires(agent_t& agent,
+                 index_maintenance_contract::session_id_t session,
                  uint64_t txn_id,
                  uint64_t commit_id,
                  key_batch_t values,
-                 components::vector::vector_t key,
                  actor_zeta::mailbox::message* msg) {
-        { agent.drop(session) }
-        ->std::same_as<actor_zeta::unique_future<void>>;
-        { agent.clear(session) }
-        ->std::same_as<actor_zeta::unique_future<core::error_t>>;
-        { agent.stage_inserts(session, txn_id, values) }
-        ->std::same_as<actor_zeta::unique_future<core::error_t>>;
-        { agent.stage_deletes(session, txn_id, values) }
-        ->std::same_as<actor_zeta::unique_future<core::error_t>>;
-        { agent.commit_inserts(session, txn_id, commit_id) }
-        ->std::same_as<actor_zeta::unique_future<core::error_t>>;
-        { agent.commit_deletes(session, txn_id, commit_id) }
-        ->std::same_as<actor_zeta::unique_future<core::error_t>>;
-        { agent.revert_inserts(session, txn_id) }
-        ->std::same_as<actor_zeta::unique_future<core::error_t>>;
-        { agent.revert_deletes(session, txn_id) }
-        ->std::same_as<actor_zeta::unique_future<core::error_t>>;
-        { agent.read_rows(session, components::expressions::compare_type::eq, key, txn_id, true) }
-        ->std::same_as<actor_zeta::unique_future<core::result_wrapper_t<std::pmr::vector<int64_t>>>>;
-        { agent.force_flush(session) }
-        ->std::same_as<actor_zeta::unique_future<core::error_t>>;
-        { agent.table_oid() }
-        ->std::same_as<components::catalog::oid_t>;
-        { agent.address() }
-        ->std::same_as<actor_zeta::actor::address_t>;
-        { agent.behavior(msg) }
-        ->std::same_as<actor_zeta::behavior_t>;
-        { agent.make_type() }
-        ->std::same_as<const char*>;
-    };
+            { agent.drop(session) } -> std::same_as<actor_zeta::unique_future<void>>;
+            { agent.clear(session) } -> std::same_as<actor_zeta::unique_future<core::error_t>>;
+            { agent.stage_inserts(session, txn_id, values) } -> std::same_as<actor_zeta::unique_future<core::error_t>>;
+            { agent.stage_deletes(session, txn_id, values) } -> std::same_as<actor_zeta::unique_future<core::error_t>>;
+            {
+                agent.commit_inserts(session, txn_id, commit_id)
+            } -> std::same_as<actor_zeta::unique_future<core::error_t>>;
+            {
+                agent.commit_deletes(session, txn_id, commit_id)
+            } -> std::same_as<actor_zeta::unique_future<core::error_t>>;
+            { agent.revert_inserts(session, txn_id) } -> std::same_as<actor_zeta::unique_future<core::error_t>>;
+            { agent.revert_deletes(session, txn_id) } -> std::same_as<actor_zeta::unique_future<core::error_t>>;
+            { agent.force_flush(session) } -> std::same_as<actor_zeta::unique_future<core::error_t>>;
+            { agent.table_oid() } -> std::same_as<components::catalog::oid_t>;
+            { agent.address() } -> std::same_as<actor_zeta::actor::address_t>;
+            { agent.behavior(msg) } -> std::same_as<actor_zeta::behavior_t>;
+            { agent.make_type() } -> std::same_as<const char*>;
+        };
+
+    template<typename agent_t>
+    concept index_agent_impl =
+        index_maintenance_impl<agent_t> &&
+        std::same_as<typename agent_t::dispatch_traits::contract_type, index_agent_contract> &&
+        requires(agent_t& agent,
+                 index_agent_contract::session_id_t session,
+                 components::vector::vector_t key,
+                 uint64_t txn_id) {
+            {
+                agent.read_rows(session, components::expressions::compare_type::eq, key, txn_id, true)
+            } -> std::same_as<actor_zeta::unique_future<core::result_wrapper_t<std::pmr::vector<int64_t>>>>;
+        };
+
+    template<typename agent_t>
+    concept vector_index_agent_impl =
+        index_maintenance_impl<agent_t> &&
+        std::same_as<typename agent_t::dispatch_traits::contract_type, vector_index_agent_contract> &&
+        requires(agent_t& agent,
+                 vector_index_agent_contract::session_id_t session,
+                 uint64_t cursor_id,
+                 components::vector::vector_t query,
+                 double radius,
+                 bool inclusive,
+                 uint64_t txn_id,
+                 bool hides_own_deletes) {
+            {
+                agent.knn_search(session, cursor_id, std::move(query), txn_id, hides_own_deletes)
+            } -> std::same_as<actor_zeta::unique_future<core::result_wrapper_t<vector_search_batch_t>>>;
+            {
+                agent.range_search(session, std::move(query), radius, inclusive, txn_id, hides_own_deletes)
+            } -> std::same_as<actor_zeta::unique_future<core::result_wrapper_t<vector_search_batch_t>>>;
+            { agent.close_cursor(session, cursor_id) } -> std::same_as<actor_zeta::unique_future<void>>;
+        };
 
 #ifdef DEV_MODE
     // Live-agent count for tests: distinguishes a dropped table from one whose agent was also freed.

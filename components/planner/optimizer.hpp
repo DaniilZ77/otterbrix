@@ -16,7 +16,9 @@ namespace components::planner {
     //   - constant_folding (on parameter expressions)
     //   - pushdown_filter
     //   - hash_join selection (needs the validate_schema stamps)
-    //   - index_selection — stamps each WHERE an index of `indexes` answers.
+    //   - limit pushdown and index_selection for WHERE
+    //   - column pruning
+    //   - diskann_optimize_scan for ordered Top-K
     // On DDL trees (sequence_t of primitive writes) it is a harmless no-op:
     // the planner leaves the match_t/join_t/aggregate_t these rules target
     // intact (DML wrappers sit on top; DDL has no such nodes).

@@ -172,6 +172,7 @@ set( ${PROJECT_NAME}_SOURCES
         test_order_by_nulls.cpp
         test_arithmetic_type_guards.cpp
         test_array_empty_literal.cpp
+        test_array_distance.cpp
         test_like_type_guards.cpp
         test_unary_plus.cpp
         test_multi_database_isolation.cpp

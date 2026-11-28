@@ -1,5 +1,6 @@
 #pragma once
 
+#include "types/types.hpp"
 #include <components/catalog/catalog_oids.hpp>
 #include <components/expressions/key.hpp>
 #include <components/logical_plan/node_create_index.hpp>
@@ -32,7 +33,8 @@ namespace components::operators {
                                          std::pmr::vector<components::expressions::key_t> keys,
                                          components::catalog::oid_t table_oid,
                                          components::catalog::oid_t index_oid,
-                                         std::string indkey);
+                                         std::string indkey,
+                                         std::pmr::vector<components::types::complex_logical_type> key_types);
 
         // CREATE INDEX lowers to a 2-node all-sink chain [backfill(root) -> metadata(left leaf)]
         // (create_plan_sequence); bottom-up needs_async_finalize drives metadata first, so
@@ -44,6 +46,7 @@ namespace components::operators {
 
         components::logical_plan::index_type index_type_;
         std::pmr::vector<components::expressions::key_t> keys_;
+        std::pmr::vector<components::types::complex_logical_type> key_types_;
         components::catalog::oid_t table_oid_;
         components::catalog::oid_t index_oid_;
         std::string indkey_;

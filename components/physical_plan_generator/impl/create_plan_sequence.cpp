@@ -66,6 +66,7 @@ namespace services::planner::impl {
                 writes.emplace_back(node->children()[i]->table_oid(),
                                     std::move(catalog_write_row(node->children()[i])));
             }
+
             auto metadata_op =
                 boost::intrusive_ptr(new components::operators::operator_create_index_metadata_t(context.resource,
                                                                                                  context.log.clone(),
@@ -77,7 +78,8 @@ namespace services::planner::impl {
                                                                                                  ci->keys(),
                                                                                                  ci->table_oid(),
                                                                                                  ci->index_oid(),
-                                                                                                 ci->indkey()));
+                                                                                                 ci->indkey(),
+                                                                                                 ci->column_types()));
             backfill_op->set_children(metadata_op, nullptr);
             return backfill_op;
         }

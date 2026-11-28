@@ -99,8 +99,8 @@ namespace services::index {
                                                        &btree_index_agent_t::commit_deletes,
                                                        &btree_index_agent_t::revert_inserts,
                                                        &btree_index_agent_t::revert_deletes,
-                                                       &btree_index_agent_t::read_rows,
-                                                       &btree_index_agent_t::force_flush>;
+                                                       &btree_index_agent_t::force_flush,
+                                                       &btree_index_agent_t::read_rows>;
 
         auto make_type() const noexcept -> const char*;
         actor_zeta::behavior_t behavior(actor_zeta::mailbox::message* msg);

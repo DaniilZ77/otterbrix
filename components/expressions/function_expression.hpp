@@ -5,8 +5,16 @@
 #include <components/compute/function.hpp>
 
 #include <memory_resource>
+#include <optional>
 
 namespace components::expressions {
+    struct array_distance_t {
+        const key_t& key;
+        core::parameter_id_t query;
+    };
+
+    std::optional<array_distance_t> parse_array_distance(const param_storage& operand);
+
     class function_expression_t;
     using function_expression_ptr = boost::intrusive_ptr<function_expression_t>;
 

@@ -30,7 +30,7 @@ namespace {
         return index_record_t{index_oid,
                               std::move(keys),
                               type,
-                              type != index_type::hashed,
+                              type == index_type::single,
                               actor_zeta::address_t::empty_address()};
     }
 
@@ -118,8 +118,19 @@ TEST_CASE("services::index::untyped_lookup_prefers_the_ordered_index") {
     CHECK(indexed_keys(records, &resource).size() == 1);
 }
 
-// no_valid must match nothing, or search_with_preferred_type's typed-then-untyped fallback
-// becomes unreachable dead code.
+TEST_CASE("services::index::diskann_requires_an_explicit_lookup") {
+    auto resource = core::pmr::otterbrix_resource();
+    index_records_t records(&resource);
+    const auto k = one_key(&resource, "k");
+    records.push_back(make_record(components::catalog::oid_t{410}, one_key(&resource, "k"), index_type::diskann));
+    CHECK(match_index(records, k) == nullptr);
+    CHECK(match_index(records, k, index_type::diskann) == &records.front());
+
+    records.push_back(make_record(components::catalog::oid_t{411}, one_key(&resource, "k"), index_type::hashed));
+    CHECK(match_index(records, k) == &records.back());
+    CHECK(match_index(records, k, index_type::single) == nullptr);
+}
+
 TEST_CASE("services::index::no_valid_names_no_backend") {
     auto resource = core::pmr::otterbrix_resource();
     index_records_t records(&resource);

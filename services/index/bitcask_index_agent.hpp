@@ -107,8 +107,8 @@ namespace services::index {
                                                        &bitcask_index_agent_t::commit_deletes,
                                                        &bitcask_index_agent_t::revert_inserts,
                                                        &bitcask_index_agent_t::revert_deletes,
-                                                       &bitcask_index_agent_t::read_rows,
-                                                       &bitcask_index_agent_t::force_flush>;
+                                                       &bitcask_index_agent_t::force_flush,
+                                                       &bitcask_index_agent_t::read_rows>;
 
         auto make_type() const noexcept -> const char*;
         actor_zeta::behavior_t behavior(actor_zeta::mailbox::message* msg);

@@ -72,6 +72,10 @@ namespace components::logical_plan {
             return false;
         }
 
+        bool has_ordered_index_on(catalog::oid_t oid, const expressions::key_t& key) const {
+            return has_index_on(oid, key, index_type::single);
+        }
+
         bool has_index_on_with_other_type(catalog::oid_t oid, const expressions::key_t& key, index_type type) const {
             const auto* info = index_info_for(oid);
             if (info == nullptr) {

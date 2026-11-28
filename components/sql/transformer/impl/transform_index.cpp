@@ -17,6 +17,10 @@ namespace components::sql::transform {
             if (std::strcmp(method, "btree") == 0) {
                 return logical_plan::index_type::single;
             }
+
+            if (std::strcmp(method, "diskann") == 0) {
+                return logical_plan::index_type::diskann;
+            }
             return logical_plan::index_type::no_valid;
         }
     } // namespace

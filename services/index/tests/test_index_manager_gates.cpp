@@ -155,14 +155,16 @@ TEST_CASE("services::index::manager::bootstrap refuses a duplicate keys+type pai
                                             kIndexOid,
                                             components::logical_plan::index_type::single,
                                             keys_of(&resource, {"id"}),
-                                            std::pmr::set<std::uint64_t>(&resource))
+                                            std::pmr::set<std::uint64_t>(&resource),
+                                            {components::types::logical_type::BIGINT})
                       .contains_error());
 
     auto duplicate = boot.bootstrap_index_sync(kTableOid,
                                                components::catalog::oid_t{static_cast<unsigned>(kIndexOid) + 1},
                                                components::logical_plan::index_type::single,
                                                keys_of(&resource, {"id"}),
-                                               std::pmr::set<std::uint64_t>(&resource));
+                                               std::pmr::set<std::uint64_t>(&resource),
+                                               {components::types::logical_type::BIGINT});
     INFO("a second index over the same (keys, type) is a duplicate however it arrives");
     REQUIRE(duplicate.contains_error());
 
@@ -194,7 +196,9 @@ TEST_CASE("services::index::manager::a multi-column key set is refused, not narr
                                            kIndexOid,
                                            components::logical_plan::index_type::single,
                                            keys_of(&resource, {"id", "name"}),
-                                           std::pmr::set<std::uint64_t>(&resource));
+                                           std::pmr::set<std::uint64_t>(&resource),
+                                           {components::types::logical_type::BIGINT,
+                                            components::types::logical_type::TEXT});
     REQUIRE(wired.contains_error());
 
     INFO("the statement door");
@@ -205,7 +209,8 @@ TEST_CASE("services::index::manager::a multi-column key set is refused, not narr
                                      keys_of(&resource, {"id", "name"}),
                                      components::logical_plan::index_type::single,
                                      components::graph_execution_context{},
-                                     /*built_compact_epoch=*/0);
+                                     /*built_compact_epoch=*/0,
+                                     {components::types::logical_type::BIGINT, components::types::logical_type::TEXT});
     REQUIRE(fut.is_ready());
     REQUIRE(std::move(fut).take_ready().contains_error());
 
@@ -297,7 +302,8 @@ TEST_CASE("services::index::manager::a staging record naming an unregistered ind
                                             kIndexOid,
                                             components::logical_plan::index_type::single,
                                             keys_of(&resource, {"id"}),
-                                            std::pmr::set<std::uint64_t>(&resource))
+                                            std::pmr::set<std::uint64_t>(&resource),
+                                            {components::types::logical_type::BIGINT})
                       .contains_error());
 
     const auto session = session_id_t::generate_uid();
@@ -367,7 +373,8 @@ TEST_CASE("services::index::manager::a catchup staging the agent refused fails t
                                             kIndexOid,
                                             components::logical_plan::index_type::single,
                                             keys_of(&resource, {"id"}),
-                                            std::pmr::set<std::uint64_t>(&resource))
+                                            std::pmr::set<std::uint64_t>(&resource),
+                                            {components::types::logical_type::BIGINT})
                       .contains_error());
     auto agents = boot.owned_btree_agents_sync();
     REQUIRE(agents.size() == 1);
@@ -441,7 +448,8 @@ TEST_CASE("services::index::manager::a refused deferred erase is re-queued, not 
                                             kIndexOid,
                                             components::logical_plan::index_type::single,
                                             keys_of(&resource, {"id"}),
-                                            std::pmr::set<std::uint64_t>(&resource))
+                                            std::pmr::set<std::uint64_t>(&resource),
+                                            {components::types::logical_type::BIGINT})
                       .contains_error());
     auto agents = boot.owned_btree_agents_sync();
     REQUIRE(agents.size() == 1);

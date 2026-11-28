@@ -47,6 +47,7 @@ set(${PROJECT_NAME}_SOURCES
         index/btree_index_disk.cpp
         index/bitcask_index_agent.cpp
         index/btree_index_agent.cpp
+        index/diskann_index_agent.cpp
         index/manager_index.cpp
         index/index_rebuild_driver.cpp
         index/index_types.cpp
@@ -75,6 +76,7 @@ target_link_libraries(
         otterbrix::casts
         otterbrix::operators
         otterbrix::date
+        otterbrix::diskann
         otterbrix::file
         otterbrix::table
         otterbrix::types

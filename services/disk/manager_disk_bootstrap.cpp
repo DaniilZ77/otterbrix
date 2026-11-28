@@ -1519,14 +1519,21 @@ namespace services::disk {
             return result;
         }
 
-        std::pmr::unordered_map<catalog::oid_t, std::pmr::string> attoid_to_name{resource_};
+        struct index_column_t {
+            std::pmr::string name;
+            catalog::oid_t type_oid;
+            std::pmr::string type_spec;
+        };
+        std::pmr::unordered_map<catalog::oid_t, index_column_t> columns{resource_};
         if (auto* attr_entry = boot_entry(boot, pg_attribute_oid)) {
             auto& attr_table = attr_entry->table_storage.table();
-            if (attr_table.column_count() >= 3 && attr_table.calculate_size() > 0) {
+            if (attr_table.column_count() > catalog::pg_attribute_col::atttypspec && attr_table.calculate_size() > 0) {
                 core::pmr::otterbrix_resource scan_resource;
                 std::vector<components::table::storage_index_t> col_indices;
                 col_indices.emplace_back(static_cast<int64_t>(catalog::pg_attribute_col::attoid));
                 col_indices.emplace_back(static_cast<int64_t>(catalog::pg_attribute_col::attname));
+                col_indices.emplace_back(static_cast<int64_t>(catalog::pg_attribute_col::atttypid));
+                col_indices.emplace_back(static_cast<int64_t>(catalog::pg_attribute_col::atttypspec));
                 components::table::table_scan_state scan_state(&scan_resource);
                 attr_table.initialize_scan(scan_state, col_indices, components::table::transaction_data::committed());
                 auto chunk_types = read_types(attr_table, col_indices, &scan_resource);
@@ -1540,9 +1547,17 @@ namespace services::disk {
                     for (uint64_t i = 0; i < chunk.size(); ++i) {
                         if (chunk.is_null(0, i) || chunk.is_null(1, i))
                             continue;
+
                         const auto att_oid = chunk.get_value<catalog::oid_t>(0, i);
-                        auto sv = chunk.get_value<std::string_view>(1, i);
-                        attoid_to_name.emplace(att_oid, std::pmr::string{sv.data(), sv.size(), resource_});
+                        const auto name = chunk.get_value<std::string_view>(1, i);
+                        const auto type_oid = chunk.is_null(2, i) ? catalog::INVALID_OID
+                                                                  : chunk.get_value<catalog::oid_t>(2, i);
+                        const auto spec = chunk.is_null(3, i) ? std::string_view{}
+                                                              : chunk.get_value<std::string_view>(3, i);
+                        columns.emplace(att_oid,
+                                        index_column_t{std::pmr::string{name, resource_},
+                                                       type_oid,
+                                                       std::pmr::string{spec, resource_}});
                     }
                 }
             }
@@ -1562,10 +1577,28 @@ namespace services::disk {
                 if (ec != std::errc{})
                     continue;
                 const auto att_oid = static_cast<catalog::oid_t>(token);
-                auto it = attoid_to_name.find(att_oid);
-                if (it == attoid_to_name.end())
+                auto it = columns.find(att_oid);
+                if (it == columns.end())
                     continue;
-                result[i].keys.emplace_back(resource_, std::string_view{it->second.data(), it->second.size()});
+
+                auto& row = result[i];
+                const auto& column = it->second;
+                components::types::complex_logical_type type{catalog::oid_to_builtin_type(column.type_oid)};
+                if (!column.type_spec.empty()) {
+                    auto decoded = catalog::decode_type_spec(resource_, column.type_spec);
+                    if (decoded.has_error()) {
+                        row.key_error = decoded.error();
+                        break;
+                    }
+                    type = std::move(decoded.value());
+                }
+                if (type.type() == components::types::logical_type::UNKNOWN) {
+                    row.key_error = core::error_t{core::error_code_t::datatype_mismatch,
+                                                  std::pmr::string{"unknown index column type", resource_}};
+                    break;
+                }
+                row.keys.emplace_back(resource_, std::string_view{column.name});
+                row.key_types.push_back(std::move(type));
             }
         }
 

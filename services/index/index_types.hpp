@@ -24,6 +24,12 @@ namespace services::index {
         uint64_t built_compact_epoch{0};
     };
 
+    struct vector_search_batch_t {
+        std::pmr::vector<int64_t> row_ids;
+        uint64_t cursor_id{0}; // Zero also on a nonempty final batch.
+        uint64_t built_compact_epoch{0};
+    };
+
     // (key, row id) pairs for one index
     struct key_batch_t {
         key_batch_t(std::pmr::memory_resource* resource)

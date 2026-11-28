@@ -7,6 +7,7 @@
 #include <components/expressions/compare_expression.hpp>
 
 #include <optional>
+#include <utility>
 
 namespace components::logical_plan {
 
@@ -20,12 +21,11 @@ namespace components::logical_plan {
         table // a named table; it must arrive at plan generation resolved
     };
 
-    // The index the optimizer chose to answer a WHERE (rule index_selection): the WHERE's single compare reads
-    // `key OP value` with the key on the left or the right, `compare` as the index reads it (key on the left).
+    // The comparison is normalized as if the indexed key were on the left.
     struct index_choice_t {
         bool key_on_left{true};
         expressions::compare_type compare{expressions::compare_type::eq};
-        index_type type{index_type::no_valid};
+        index_type preferred_type{index_type::no_valid};
     };
 
     class node_match_t final : public node_t {
@@ -47,7 +47,7 @@ namespace components::logical_plan {
         const row_cap_t& read_cap() const noexcept { return read_cap_; }
 
         // Set by the index_selection rule; plan generation reads this WHERE through the index.
-        void set_index(const index_choice_t& choice) noexcept { index_ = choice; }
+        void set_index(index_choice_t choice) noexcept { index_.emplace(std::move(choice)); }
         const std::optional<index_choice_t>& index() const noexcept { return index_; }
 
     private:

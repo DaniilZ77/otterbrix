@@ -19,6 +19,7 @@
 
 #include <services/index/bitcask_index_agent.hpp>
 #include <services/index/btree_index_agent.hpp>
+#include <services/index/diskann_index_agent.hpp>
 #include <services/index/index_agent_contract.hpp>
 
 #include <algorithm>
@@ -129,7 +130,228 @@ namespace {
         env_var_guard_t& operator=(const env_var_guard_t&) = delete;
     };
 
+    using diskann_agent = services::index::diskann_index_agent_t;
+    using vector_contract = services::index::vector_index_agent_contract;
+
+    auto make_diskann_agent(std::pmr::memory_resource* resource, log_t& log) {
+        auto created = diskann_agent::create(resource, kTableOid, kIndexOid, 2, log);
+        REQUIRE_FALSE(created.has_error());
+        return std::move(created.value());
+    }
+
+    auto points(std::pmr::memory_resource* resource, int64_t first, size_t count) {
+        const auto type =
+            components::types::complex_logical_type::create_array(components::types::logical_type::FLOAT, 2);
+        components::vector::vector_t values(resource, type, count);
+        for (size_t i = 0; i < count; ++i) {
+            const auto id = static_cast<float>(first + static_cast<int64_t>(i));
+            values.entry().data<float>()[2 * i] = 3.0f * id;
+            values.entry().data<float>()[2 * i + 1] = 4.0f * id;
+        }
+        return values;
+    }
+
+    services::index::key_batch_t vector_rows(std::pmr::memory_resource* resource, int64_t first, size_t count) {
+        services::index::key_batch_t batch(resource);
+        for (size_t i = 0; i < count; ++i) {
+            batch.ids.push_back(first + static_cast<int64_t>(i));
+        }
+        batch.keys.emplace_back(points(resource, first, count), count);
+        return batch;
+    }
+
 } // namespace
+
+TEST_CASE("services::index::DiskANN range and kNN searches") {
+    constexpr size_t capacity = components::vector::DEFAULT_VECTOR_CAPACITY;
+    auto resource = core::pmr::otterbrix_resource();
+    auto log = make_test_log();
+    auto agent = make_diskann_agent(&resource, log);
+    const auto session = session_id_t::generate_uid();
+    const uint64_t txn1 = TRANSACTION_ID_START + 1;
+    const uint64_t txn2 = TRANSACTION_ID_START + 2;
+
+    auto insert_rows = [&](size_t count) {
+        for (size_t first = 0; first < count; first += capacity) {
+            auto rows = vector_rows(&resource, static_cast<int64_t>(first), std::min(capacity, count - first));
+            REQUIRE_FALSE(ask<&vector_contract::stage_inserts>(agent, session, txn1, std::move(rows)).contains_error());
+        }
+        REQUIRE_FALSE(ask<&vector_contract::commit_inserts>(agent, session, txn1, commit_id_of(txn1)).contains_error());
+    };
+    auto range = [&](double radius, bool inclusive) {
+        auto result =
+            ask<&vector_contract::range_search>(agent, session, points(&resource, 0, 1), radius, inclusive, txn2, true);
+        REQUIRE_FALSE(result.has_error());
+        REQUIRE(result.value().cursor_id == 0);
+        return sorted(std::move(result.value().row_ids));
+    };
+    auto knn = [&](uint64_t cursor_id) {
+        const bool opening = cursor_id == 0;
+        return ask<&vector_contract::knn_search>(
+            agent,
+            session,
+            cursor_id,
+            opening ? points(&resource, 0, 1)
+                    : components::vector::vector_t{&resource, components::types::logical_type::NA},
+            opening ? txn2 : uint64_t{0},
+            opening);
+    };
+    auto batch = [&](uint64_t cursor_id = 0) {
+        auto result = knn(cursor_id);
+        REQUIRE_FALSE(result.has_error());
+        return std::move(result.value());
+    };
+    auto check_missing = [&](uint64_t cursor_id) {
+        auto result = knn(cursor_id);
+        REQUIRE(result.has_error());
+        CHECK(result.error().type == core::error_code_t::undefined_cursor);
+    };
+
+    SECTION("range distinguishes strict and inclusive bounds") {
+        insert_rows(5);
+        CHECK(range(0, false).empty());
+        CHECK(range(0, true) == std::vector<int64_t>{0});
+        CHECK(range(5, false) == std::vector<int64_t>{0});
+        CHECK(range(5, true) == std::vector<int64_t>{0, 1});
+        CHECK(range(5.00000001, false) == std::vector<int64_t>{0, 1});
+        CHECK(range(4.99999999, true) == std::vector<int64_t>{0});
+        CHECK(range(15, false) == std::vector<int64_t>{0, 1, 2});
+        CHECK(range(15, true) == std::vector<int64_t>{0, 1, 2, 3});
+    }
+
+    SECTION("range returns all matches in one reply") {
+        insert_rows(capacity + 2);
+        CHECK(range(5.0 * capacity, true).size() == capacity + 1);
+    }
+
+    SECTION("empty and full kNN batches need no continuation") {
+        auto empty = batch();
+        CHECK(empty.row_ids.empty());
+        CHECK(empty.cursor_id == 0);
+        insert_rows(capacity);
+        auto full = batch();
+        CHECK(full.row_ids.size() == capacity);
+        CHECK(full.cursor_id == 0);
+        check_missing(42);
+    }
+
+    SECTION("kNN orders committed rows by distance") {
+        insert_rows(5);
+        auto result = batch();
+        CHECK(result.cursor_id == 0);
+        CHECK(result.row_ids == std::pmr::vector<int64_t>{0, 1, 2, 3, 4});
+    }
+
+    SECTION("closing one kNN cursor leaves the other readable") {
+        insert_rows(capacity + 1);
+        auto first = batch();
+        auto other = batch();
+        REQUIRE(first.cursor_id != 0);
+        REQUIRE(other.cursor_id != 0);
+        REQUIRE(other.cursor_id != first.cursor_id);
+        CHECK(other.row_ids == first.row_ids);
+        ask<&vector_contract::close_cursor>(agent, session, other.cursor_id);
+        check_missing(other.cursor_id);
+        auto last = batch(first.cursor_id);
+        REQUIRE(last.row_ids.size() == 1);
+        CHECK(last.row_ids.front() == static_cast<int64_t>(capacity));
+    }
+
+    SECTION("kNN retires the cursor after the last batch") {
+        insert_rows(2 * capacity + 2);
+        auto first = batch();
+        REQUIRE(first.row_ids.size() == capacity);
+        REQUIRE(first.cursor_id != 0);
+        auto middle = batch(first.cursor_id);
+        REQUIRE(middle.cursor_id == first.cursor_id);
+        REQUIRE(middle.row_ids.size() == capacity);
+        CHECK(middle.row_ids.front() == static_cast<int64_t>(capacity));
+        auto last = batch(middle.cursor_id);
+        CHECK(last.cursor_id == 0);
+        REQUIRE(last.row_ids.size() == 2);
+        CHECK(last.row_ids.front() == static_cast<int64_t>(2 * capacity));
+        check_missing(first.cursor_id);
+    }
+}
+
+TEST_CASE("services::index::DiskANN transaction visibility for range and kNN") {
+    auto resource = core::pmr::otterbrix_resource();
+    auto log = make_test_log();
+    auto agent = make_diskann_agent(&resource, log);
+    const auto session = session_id_t::generate_uid();
+    const uint64_t txn1 = TRANSACTION_ID_START + 1;
+    const uint64_t txn2 = TRANSACTION_ID_START + 2;
+    const uint64_t txn3 = TRANSACTION_ID_START + 3;
+
+    auto check_visible = [&](uint64_t txn, const std::vector<int64_t>& expected, bool hide_deletes = true) {
+        CAPTURE(txn, hide_deletes);
+        auto range =
+            ask<&vector_contract::range_search>(agent, session, points(&resource, 0, 1), 10.0, true, txn, hide_deletes);
+        REQUIRE_FALSE(range.has_error());
+        REQUIRE(range.value().cursor_id == 0);
+        CHECK(sorted(std::move(range.value().row_ids)) == expected);
+        auto knn =
+            ask<&vector_contract::knn_search>(agent, session, uint64_t{0}, points(&resource, 0, 1), txn, hide_deletes);
+        REQUIRE_FALSE(knn.has_error());
+        REQUIRE(knn.value().cursor_id == 0);
+        CHECK(sorted(std::move(knn.value().row_ids)) == expected);
+    };
+
+    REQUIRE_FALSE(ask<&vector_contract::stage_inserts>(agent, session, txn1, vector_rows(&resource, 1, 1))
+                      .contains_error());
+
+    SECTION("only the writer sees its staged insert") {
+        check_visible(txn1, {1});
+        check_visible(txn2, {});
+        check_visible(0, {});
+    }
+
+    SECTION("committing publishes only the committing transaction's inserts") {
+        REQUIRE_FALSE(ask<&vector_contract::stage_inserts>(agent, session, txn2, vector_rows(&resource, 2, 1))
+                          .contains_error());
+        check_visible(txn2, {2});
+        REQUIRE_FALSE(ask<&vector_contract::commit_inserts>(agent, session, txn1, commit_id_of(txn1)).contains_error());
+        check_visible(txn2, {1, 2});
+        check_visible(txn3, {1});
+        check_visible(0, {1});
+    }
+
+    SECTION("reverting an insert discards the writer's staged row") {
+        check_visible(txn1, {1});
+        REQUIRE_FALSE(ask<&vector_contract::revert_inserts>(agent, session, txn1).contains_error());
+        check_visible(txn1, {});
+        check_visible(txn2, {});
+    }
+
+    SECTION("a staged delete hides the row only from the deleting transaction") {
+        REQUIRE_FALSE(ask<&vector_contract::commit_inserts>(agent, session, txn1, commit_id_of(txn1)).contains_error());
+        REQUIRE_FALSE(ask<&vector_contract::stage_deletes>(agent, session, txn2, vector_rows(&resource, 1, 1))
+                          .contains_error());
+        check_visible(txn2, {});
+        check_visible(txn2, {1}, false);
+        check_visible(txn3, {1});
+    }
+
+    SECTION("committing the delete removes the row for other readers") {
+        REQUIRE_FALSE(ask<&vector_contract::commit_inserts>(agent, session, txn1, commit_id_of(txn1)).contains_error());
+        REQUIRE_FALSE(ask<&vector_contract::stage_deletes>(agent, session, txn2, vector_rows(&resource, 1, 1))
+                          .contains_error());
+        check_visible(txn3, {1});
+        REQUIRE_FALSE(ask<&vector_contract::commit_deletes>(agent, session, txn2, commit_id_of(txn2)).contains_error());
+        check_visible(txn3, {});
+        check_visible(0, {});
+    }
+
+    SECTION("reverting the delete restores the row for the writer") {
+        REQUIRE_FALSE(ask<&vector_contract::commit_inserts>(agent, session, txn1, commit_id_of(txn1)).contains_error());
+        REQUIRE_FALSE(ask<&vector_contract::stage_deletes>(agent, session, txn2, vector_rows(&resource, 1, 1))
+                          .contains_error());
+        check_visible(txn2, {});
+        REQUIRE_FALSE(ask<&vector_contract::revert_deletes>(agent, session, txn2).contains_error());
+        check_visible(txn2, {1});
+        check_visible(txn3, {1});
+    }
+}
 
 // --- The txn buffer, over the ORDERED family --------------------------------------
 

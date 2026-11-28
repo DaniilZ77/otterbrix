@@ -1,5 +1,13 @@
 #include "manager_index.hpp"
+#include "diskann_index_agent.hpp"
+#include "index_contract.hpp"
 #include "index_types.hpp"
+#include "logical_plan/node_create_index.hpp"
+#include "types/types.hpp"
+#include <csetjmp>
+#include <cstddef>
+#include <ios>
+#include <limits>
 #include <services/dev_pump.hpp>
 
 #include <actor-zeta/spawn.hpp>
@@ -15,6 +23,8 @@
 #include <services/wal/record.hpp>
 #include <set>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace {
     // chunk.row_ids must be physical ids, not positions: rebuild scans compact positions but not ids.
@@ -108,7 +118,7 @@ namespace services::index {
                                       const components::index::keys_base_storage_t& keys) {
         const index_record_t* unordered_match = nullptr;
         for (const auto& record : records) {
-            if (record.keys != keys) {
+            if (record.keys != keys || record.type == components::logical_plan::index_type::diskann) {
                 continue;
             }
             if (record.ordered) {
@@ -119,6 +129,13 @@ namespace services::index {
             }
         }
         return unordered_match;
+    }
+
+    static const index_record_t* lookup_for_search(const index_records_t& records,
+                                                   const components::index::keys_base_storage_t& keys,
+                                                   components::logical_plan::index_type type) {
+        return type == components::logical_plan::index_type::no_valid ? match_index(records, keys)
+                                                                     : match_index(records, keys, type);
     }
 
     std::pmr::vector<components::index::keys_base_storage_t> indexed_keys(const index_records_t& records,
@@ -274,12 +291,14 @@ namespace services::index {
         , bitcask_segment_record_limit_(bitcask_segment_record_limit)
         , btree_flush_threshold_(btree_flush_threshold)
         , indexes_per_oid_(resource)
+        , vector_cursors_(resource)
         , dropped_table_agents_(resource)
         , deferred_deletes_(resource)
         , catchup_failures_(resource)
         , mirrored_ranges_(resource)
         , bitcask_agents_owned_(resource)
         , btree_agents_owned_(resource)
+        , diskann_agents_owned_(resource)
         , parked_agents_(resource)
         , pending_void_(resource)
         , pump_(pump) {
@@ -465,6 +484,18 @@ namespace services::index {
                 co_await actor_zeta::dispatch(this, &manager_index_t::search_with_preferred_type, msg);
                 break;
             }
+            case actor_zeta::msg_id<manager_index_t, &manager_index_t::knn_search>: {
+                co_await actor_zeta::dispatch(this, &manager_index_t::knn_search, msg);
+                break;
+            }
+            case actor_zeta::msg_id<manager_index_t, &manager_index_t::range_search>: {
+                co_await actor_zeta::dispatch(this, &manager_index_t::range_search, msg);
+                break;
+            }
+            case actor_zeta::msg_id<manager_index_t, &manager_index_t::close_vector_cursor>: {
+                co_await actor_zeta::dispatch(this, &manager_index_t::close_vector_cursor, msg);
+                break;
+            }
             case actor_zeta::msg_id<manager_index_t, &manager_index_t::flush_all_indexes>: {
                 co_await actor_zeta::dispatch(this, &manager_index_t::flush_all_indexes, msg);
                 break;
@@ -592,7 +623,8 @@ namespace services::index {
                                                         components::catalog::oid_t index_oid,
                                                         components::logical_plan::index_type type,
                                                         components::index::keys_base_storage_t keys,
-                                                        std::pmr::set<std::uint64_t> commit_ids) {
+                                                        std::pmr::set<std::uint64_t> commit_ids,
+                                                        std::pmr::vector<components::types::complex_logical_type> key_types) {
         // Mirrors create_index's gates and agent-first order (see there for why each gate exists).
         auto it = indexes_per_oid_.find(table_oid);
         if (it == indexes_per_oid_.end()) {
@@ -614,7 +646,7 @@ namespace services::index {
                                  resource_}};
         }
 
-        if (keys.size() != 1) {
+        if (keys.size() != 1 || key_types.size() != 1) {
             return core::error_t{
                 core::error_code_t::internal_error,
                 std::pmr::string{"index bootstrap: multi-column indexes are not supported by any backend; the "
@@ -623,7 +655,8 @@ namespace services::index {
         }
 
         if (type != components::logical_plan::index_type::single &&
-            type != components::logical_plan::index_type::hashed) {
+            type != components::logical_plan::index_type::hashed &&
+            type != components::logical_plan::index_type::diskann) {
             return core::error_t{core::error_code_t::internal_error,
                                  std::pmr::string{"index bootstrap: unsupported index type", resource_}};
         }
@@ -636,7 +669,7 @@ namespace services::index {
                                  resource_}};
         }
 
-        auto spawned = spawn_disk_agent(table_oid, index_oid, type, std::move(commit_ids));
+        auto spawned = spawn_disk_agent(table_oid, index_oid, type, std::move(commit_ids), key_types.front());
         if (spawned.has_error()) {
             return spawned.error();
         }
@@ -690,14 +723,21 @@ namespace services::index {
                 return;
             }
         }
+        for (auto& agent : diskann_agents_owned_) {
+            if (agent && agent->address() == addr) {
+                scheduler_->enqueue(agent.get());
+                return;
+            }
+        }
     }
 
     core::result_wrapper_t<manager_index_t::spawned_agent_t>
     manager_index_t::spawn_disk_agent(components::catalog::oid_t table_oid,
                                       components::catalog::oid_t index_oid,
                                       components::logical_plan::index_type type,
-                                      std::pmr::set<std::uint64_t> commit_ids) {
-        // The one place pg_index.indtype maps to a backend class: hashed -> bitcask LSM, else -> ordered b+tree.
+                                      std::pmr::set<std::uint64_t> commit_ids,
+                                      const components::types::complex_logical_type& key_type) {
+        // Map pg_index.indtype to its storage backend.
         if (type == components::logical_plan::index_type::hashed) {
             auto agent = bitcask_index_agent_t::create(resource_,
                                                        path_db_,
@@ -715,6 +755,26 @@ namespace services::index {
             return spawned_agent_t{addr,
                                    bitcask_index_agent_t::index_type_v,
                                    bitcask_index_agent_t::supports_ordered_probe_v};
+        } else if (type == components::logical_plan::index_type::diskann) {
+            using namespace components::types;
+            if (key_type.type() != logical_type::ARRAY || key_type.child_type().type() != logical_type::FLOAT) {
+                return core::error_t{core::error_code_t::datatype_mismatch,
+                                     std::pmr::string{"DiskANN requires an ARRAY of FLOAT values", resource_}};
+            }
+            const auto dimensions = key_type.extension_as<array_logical_type_extension>()->size();
+            auto agent = diskann_index_agent_t::create(resource_,
+                                                       table_oid,
+                                                       index_oid,
+                                                       dimensions,
+                                                       log_);
+            if (agent.has_error()) {
+                return agent.error();
+            }
+            auto addr = agent.value()->address();
+            diskann_agents_owned_.emplace_back(std::move(agent.value()));
+            return spawned_agent_t{addr,
+                                   diskann_index_agent_t::index_type_v,
+                                   diskann_index_agent_t::supports_ordered_probe_v};
         }
         auto agent =
             btree_index_agent_t::create(resource_, path_db_, table_oid, index_oid, btree_flush_threshold_, log_);
@@ -741,6 +801,7 @@ namespace services::index {
         };
         take(bitcask_agents_owned_, dying.bitcask);
         take(btree_agents_owned_, dying.btree);
+        take(diskann_agents_owned_, dying.diskann);
         return dying;
     }
 
@@ -772,7 +833,9 @@ namespace services::index {
             return false;
         };
         if (!take(bitcask_agents_owned_, dying.bitcask)) {
-            take(btree_agents_owned_, dying.btree);
+            if (!take(btree_agents_owned_, dying.btree)) {
+                take(diskann_agents_owned_, dying.diskann);
+            }
         }
         return dying;
     }
@@ -780,14 +843,16 @@ namespace services::index {
     std::pmr::vector<manager_index_t::unique_future<void>>
     manager_index_t::send_drop_to_detached(detached_agents_t& dying, session_id_t session) {
         std::pmr::vector<unique_future<void>> futures(resource_);
-        futures.reserve(dying.bitcask.size() + dying.btree.size());
+        futures.reserve(dying.bitcask.size() + dying.btree.size() + dying.diskann.size());
         auto send_drop = [&](auto& owned) {
             for (auto& agent : owned) {
                 if (!agent) {
                     continue;
                 }
+                std::erase_if(vector_cursors_,
+                              [&](const auto& entry) { return entry.second.agent == agent->address(); });
                 auto [needs_sched, fut] =
-                    actor_zeta::otterbrix::send<&index_agent_contract::drop>(agent->address(), session);
+                    actor_zeta::otterbrix::send<&index_maintenance_contract::drop>(agent->address(), session);
                 if (needs_sched) {
                     scheduler_->enqueue(agent.get());
                 }
@@ -796,6 +861,7 @@ namespace services::index {
         };
         send_drop(dying.bitcask);
         send_drop(dying.btree);
+        send_drop(dying.diskann);
         return futures;
     }
 
@@ -805,6 +871,9 @@ namespace services::index {
         }
         for (auto& agent : dying.btree) {
             parked_agents_.btree.emplace_back(std::move(agent));
+        }
+        for (auto& agent : dying.diskann) {
+            parked_agents_.diskann.emplace_back(std::move(agent));
         }
     }
 
@@ -839,7 +908,8 @@ namespace services::index {
         components::logical_plan::index_type type,
         // Unused; kept because it's part of index_contract::create_index, which every caller sends.
         components::graph_execution_context /*context*/,
-        uint64_t built_compact_epoch) {
+        uint64_t built_compact_epoch,
+        std::pmr::vector<components::types::complex_logical_type> key_types) {
         trace(log_,
               "manager_index_t::create_index: index_oid={} on oid={}",
               static_cast<unsigned>(index_oid),
@@ -858,12 +928,13 @@ namespace services::index {
         }
 
         if (type != components::logical_plan::index_type::single &&
-            type != components::logical_plan::index_type::hashed) {
+            type != components::logical_plan::index_type::hashed &&
+            type != components::logical_plan::index_type::diskann) {
             co_return core::error_t{core::error_code_t::unimplemented_yet,
                                     std::pmr::string{"unsupported index type", resource_}};
         }
 
-        if (keys.size() != 1) {
+        if (keys.size() != 1 || key_types.size() != 1) {
             co_return core::error_t{
                 core::error_code_t::unimplemented_yet,
                 std::pmr::string{"index create: multi-column indexes are not supported by any backend; the "
@@ -879,7 +950,7 @@ namespace services::index {
                                  resource_}};
         }
 
-        auto spawned = spawn_disk_agent(table_oid, index_oid, type, std::pmr::set<std::uint64_t>(resource_));
+        auto spawned = spawn_disk_agent(table_oid, index_oid, type, std::pmr::set<std::uint64_t>(resource_), key_types.front());
         if (spawned.has_error()) {
             error(log_,
                   "manager_index_t::create_index: index_oid={} on oid={} failed, "
@@ -959,10 +1030,11 @@ namespace services::index {
 #ifdef DEV_MODE
             note_stage_insert_batch(this);
 #endif
-            auto [needs_sched, f] = actor_zeta::otterbrix::send<&index_agent_contract::stage_inserts>(record.address,
-                                                                                                      ctx.session,
-                                                                                                      txn_id,
-                                                                                                      std::move(batch));
+            auto [needs_sched, f] =
+                actor_zeta::otterbrix::send<&index_maintenance_contract::stage_inserts>(record.address,
+                                                                                        ctx.session,
+                                                                                        txn_id,
+                                                                                        std::move(batch));
             schedule_agent(record.address, needs_sched);
             futures.emplace_back(std::move(f));
         }
@@ -997,10 +1069,11 @@ namespace services::index {
             if (batch.empty()) {
                 continue;
             }
-            auto [needs_sched, f] = actor_zeta::otterbrix::send<&index_agent_contract::stage_deletes>(record.address,
-                                                                                                      ctx.session,
-                                                                                                      txn_id,
-                                                                                                      std::move(batch));
+            auto [needs_sched, f] =
+                actor_zeta::otterbrix::send<&index_maintenance_contract::stage_deletes>(record.address,
+                                                                                        ctx.session,
+                                                                                        txn_id,
+                                                                                        std::move(batch));
             schedule_agent(record.address, needs_sched);
             futures.emplace_back(std::move(f));
         }
@@ -1042,10 +1115,10 @@ namespace services::index {
             auto old_batch = collect_by_row_ids(resource_, record.keys, old_data, row_ids);
             if (!old_batch.empty()) {
                 auto [needs_sched, f] =
-                    actor_zeta::otterbrix::send<&index_agent_contract::stage_deletes>(record.address,
-                                                                                      ctx.session,
-                                                                                      txn_id,
-                                                                                      std::move(old_batch));
+                    actor_zeta::otterbrix::send<&index_maintenance_contract::stage_deletes>(record.address,
+                                                                                            ctx.session,
+                                                                                            txn_id,
+                                                                                            std::move(old_batch));
                 schedule_agent(record.address, needs_sched);
                 futures.emplace_back(std::move(f));
             }
@@ -1055,10 +1128,10 @@ namespace services::index {
                 note_stage_insert_batch(this);
 #endif
                 auto [needs_sched, f] =
-                    actor_zeta::otterbrix::send<&index_agent_contract::stage_inserts>(record.address,
-                                                                                      ctx.session,
-                                                                                      txn_id,
-                                                                                      std::move(new_batch));
+                    actor_zeta::otterbrix::send<&index_maintenance_contract::stage_inserts>(record.address,
+                                                                                            ctx.session,
+                                                                                            txn_id,
+                                                                                            std::move(new_batch));
                 schedule_agent(record.address, needs_sched);
                 futures.emplace_back(std::move(f));
             }
@@ -1140,10 +1213,10 @@ namespace services::index {
                 continue;
             for (const auto& record : it->second) {
                 auto [needs_sched, f] =
-                    actor_zeta::otterbrix::send<&index_agent_contract::commit_inserts>(record.address,
-                                                                                       session,
-                                                                                       txn_id,
-                                                                                       commit_id);
+                    actor_zeta::otterbrix::send<&index_maintenance_contract::commit_inserts>(record.address,
+                                                                                             session,
+                                                                                             txn_id,
+                                                                                             commit_id);
                 schedule_agent(record.address, needs_sched);
                 futures.emplace_back(std::move(f));
             }
@@ -1239,7 +1312,9 @@ namespace services::index {
         futures.reserve(it->second.size());
         for (const auto& record : it->second) {
             auto [needs_sched, f] =
-                actor_zeta::otterbrix::send<&index_agent_contract::revert_inserts>(record.address, ctx.session, txn_id);
+                actor_zeta::otterbrix::send<&index_maintenance_contract::revert_inserts>(record.address,
+                                                                                         ctx.session,
+                                                                                         txn_id);
             schedule_agent(record.address, needs_sched);
             futures.emplace_back(std::move(f));
         }
@@ -1264,7 +1339,9 @@ namespace services::index {
         futures.reserve(it->second.size());
         for (const auto& record : it->second) {
             auto [needs_sched, f] =
-                actor_zeta::otterbrix::send<&index_agent_contract::revert_deletes>(record.address, ctx.session, txn_id);
+                actor_zeta::otterbrix::send<&index_maintenance_contract::revert_deletes>(record.address,
+                                                                                         ctx.session,
+                                                                                         txn_id);
             schedule_agent(record.address, needs_sched);
             futures.emplace_back(std::move(f));
         }
@@ -1326,7 +1403,7 @@ namespace services::index {
         futures.reserve(it->second.size() * 3);
         for (const auto& record : it->second) {
             auto [clear_sched, clear_future] =
-                actor_zeta::otterbrix::send<&index_agent_contract::clear>(record.address, session);
+                actor_zeta::otterbrix::send<&index_maintenance_contract::clear>(record.address, session);
             schedule_agent(record.address, clear_sched);
             futures.emplace_back(std::move(clear_future));
 
@@ -1342,18 +1419,18 @@ namespace services::index {
             note_stage_insert_batch(this);
 #endif
             auto [stage_sched, stage_future] =
-                actor_zeta::otterbrix::send<&index_agent_contract::stage_inserts>(record.address,
-                                                                                  session,
-                                                                                  uint64_t{0},
-                                                                                  std::move(batch));
+                actor_zeta::otterbrix::send<&index_maintenance_contract::stage_inserts>(record.address,
+                                                                                        session,
+                                                                                        uint64_t{0},
+                                                                                        std::move(batch));
             schedule_agent(record.address, stage_sched);
             futures.emplace_back(std::move(stage_future));
 
             auto [commit_sched, commit_future] =
-                actor_zeta::otterbrix::send<&index_agent_contract::commit_inserts>(record.address,
-                                                                                   session,
-                                                                                   uint64_t{0},
-                                                                                   uint64_t{0});
+                actor_zeta::otterbrix::send<&index_maintenance_contract::commit_inserts>(record.address,
+                                                                                         session,
+                                                                                         uint64_t{0},
+                                                                                         uint64_t{0});
             schedule_agent(record.address, commit_sched);
             futures.emplace_back(std::move(commit_future));
         }
@@ -1405,17 +1482,17 @@ namespace services::index {
                                     std::pmr::string{"index search: no index engine for the table oid", resource_}};
         }
 
-        const auto* record = match_index(it->second, keys, preferred_type);
-        if (record == nullptr) {
-            record = match_index(it->second, keys);
-        }
+        const auto* record = lookup_for_search(it->second, keys, preferred_type);
         if (record == nullptr) {
             co_return core::error_t{
                 core::error_code_t::internal_error,
-                std::pmr::string{"index search: the table has no index on the predicate key", resource_}};
+                std::pmr::string{"index search: no matching index for the requested key and type", resource_}};
         }
 
-        // A null test needs no ordering: is_null is one key's bucket, is_not_null is every other key.
+        if (record->type == components::logical_plan::index_type::diskann) {
+            co_return core::error_t{core::error_code_t::unimplemented_yet,
+                                    std::pmr::string{"DiskANN requires knn_search or range_search", resource_}};
+        }
         const bool is_null_test = compare == components::expressions::compare_type::is_null ||
                                   compare == components::expressions::compare_type::is_not_null;
         if (compare != components::expressions::compare_type::eq && !is_null_test && !record->ordered) {
@@ -1465,6 +1542,137 @@ namespace services::index {
                                                       txn_id,
                                                       hides_own_deletes,
                                                       std::move(context));
+    }
+
+    core::result_wrapper_t<const index_record_t*>
+    manager_index_t::find_vector_index(components::catalog::oid_t table_oid,
+                                       const components::index::keys_base_storage_t& keys,
+                                       components::logical_plan::index_type preferred_type) const {
+        if (preferred_type != components::logical_plan::index_type::diskann) {
+            return core::error_t{core::error_code_t::internal_error,
+                                 std::pmr::string{"unsupported vector index type", resource_}};
+        }
+        const auto table = indexes_per_oid_.find(table_oid);
+        const auto* record =
+            table == indexes_per_oid_.end() ? nullptr : match_index(table->second, keys, preferred_type);
+        if (!record) {
+            return core::error_t{core::error_code_t::internal_error,
+                                 std::pmr::string{"vector search: no DiskANN index on the requested key", resource_}};
+        }
+
+#ifdef DEV_MODE
+        g_index_agent_reads.fetch_add(1, std::memory_order_relaxed);
+#endif
+        return record;
+    }
+
+    manager_index_t::unique_future<core::result_wrapper_t<vector_search_batch_t>>
+    manager_index_t::knn_search(session_id_t session,
+                                uint64_t cursor_id,
+                                components::catalog::oid_t table_oid,
+                                components::index::keys_base_storage_t keys,
+                                components::logical_plan::index_type preferred_type,
+                                components::vector::vector_t query,
+                                uint64_t txn_id,
+                                bool hides_own_deletes) {
+        auto cursor = vector_cursors_.end();
+        if (cursor_id == 0) {
+            auto found = find_vector_index(table_oid, keys, preferred_type);
+            if (found.has_error()) {
+                co_return found.error();
+            }
+            // Reserve the route before awaiting the agent so a concurrent DROP invalidates it.
+            cursor_id = next_cursor_id_++;
+            const auto* record = found.value();
+            const vector_cursor_t route{record->address, record->built_compact_epoch};
+            cursor = vector_cursors_.emplace(cursor_id, route).first;
+        } else {
+            cursor = vector_cursors_.find(cursor_id);
+            if (cursor == vector_cursors_.end()) {
+                co_return core::error_t{core::error_code_t::undefined_cursor,
+                                        std::pmr::string{"vector search cursor not found", resource_}};
+            }
+        }
+        const auto agent = cursor->second.agent;
+        auto [needs_sched, future] =
+            actor_zeta::otterbrix::send<&vector_index_agent_contract::knn_search>(agent,
+                                                                                  session,
+                                                                                  cursor->second.agent_cursor_id,
+                                                                                  std::move(query),
+                                                                                  txn_id,
+                                                                                  hides_own_deletes);
+        schedule_agent(agent, needs_sched);
+        co_return finish_vector_batch(cursor_id, co_await std::move(future));
+    }
+
+    manager_index_t::unique_future<core::result_wrapper_t<vector_search_batch_t>>
+    manager_index_t::range_search(session_id_t session,
+                                  components::catalog::oid_t table_oid,
+                                  components::index::keys_base_storage_t keys,
+                                  components::logical_plan::index_type preferred_type,
+                                  components::vector::vector_t query,
+                                  double radius,
+                                  bool inclusive,
+                                  uint64_t txn_id,
+                                  bool hides_own_deletes) {
+        auto found = find_vector_index(table_oid, keys, preferred_type);
+        if (found.has_error()) {
+            co_return found.error();
+        }
+        const auto agent = found.value()->address;
+        const auto epoch = found.value()->built_compact_epoch;
+        auto [needs_sched, future] =
+            actor_zeta::otterbrix::send<&vector_index_agent_contract::range_search>(agent,
+                                                                                    session,
+                                                                                    std::move(query),
+                                                                                    radius,
+                                                                                    inclusive,
+                                                                                    txn_id,
+                                                                                    hides_own_deletes);
+        schedule_agent(agent, needs_sched);
+        auto result = co_await std::move(future);
+        if (!result.has_error()) {
+            result.value().built_compact_epoch = epoch;
+        }
+        co_return result;
+    }
+
+    core::result_wrapper_t<vector_search_batch_t>
+    manager_index_t::finish_vector_batch(uint64_t cursor_id, core::result_wrapper_t<vector_search_batch_t> result) {
+        // The cursor can be closed or its index dropped while awaiting the agent.
+        const auto it = vector_cursors_.find(cursor_id);
+        if (it == vector_cursors_.end()) {
+            return core::error_t{core::error_code_t::write_conflict,
+                                 std::pmr::string{"vector search cursor closed during fetch", resource_}};
+        }
+        if (result.has_error()) {
+            vector_cursors_.erase(it);
+            return result;
+        }
+        auto& batch = result.value();
+        batch.built_compact_epoch = it->second.built_compact_epoch;
+        if (batch.cursor_id == 0) {
+            vector_cursors_.erase(it);
+        } else {
+            it->second.agent_cursor_id = std::exchange(batch.cursor_id, cursor_id);
+        }
+        return result;
+    }
+
+    manager_index_t::unique_future<void> manager_index_t::close_vector_cursor(session_id_t session,
+                                                                              uint64_t cursor_id) {
+        const auto it = vector_cursors_.find(cursor_id);
+        if (it == vector_cursors_.end() || it->second.agent_cursor_id == 0) {
+            co_return;
+        }
+        const auto cursor = it->second;
+        vector_cursors_.erase(it);
+        auto [needs_sched, future] =
+            actor_zeta::otterbrix::send<&vector_index_agent_contract::close_cursor>(cursor.agent,
+                                                                                    session,
+                                                                                    cursor.agent_cursor_id);
+        schedule_agent(cursor.agent, needs_sched);
+        co_await std::move(future);
     }
 
     manager_index_t::unique_future<std::pmr::vector<components::index::keys_base_storage_t>>
@@ -1705,14 +1913,14 @@ namespace services::index {
         pending_void_.clear();
 
         std::pmr::vector<unique_future<core::error_t>> futures(resource_);
-        futures.reserve(bitcask_agents_owned_.size() + btree_agents_owned_.size());
+        futures.reserve(bitcask_agents_owned_.size() + btree_agents_owned_.size() + diskann_agents_owned_.size());
         auto flush_all = [&](auto& owned) {
             for (auto& agent : owned) {
                 if (!agent) {
                     continue;
                 }
                 auto [needs_sched, fut] =
-                    actor_zeta::otterbrix::send<&index_agent_contract::force_flush>(agent->address(), session);
+                    actor_zeta::otterbrix::send<&index_maintenance_contract::force_flush>(agent->address(), session);
                 if (needs_sched) {
                     scheduler_->enqueue(agent.get());
                 }
@@ -1721,6 +1929,7 @@ namespace services::index {
         };
         flush_all(bitcask_agents_owned_);
         flush_all(btree_agents_owned_);
+        flush_all(diskann_agents_owned_);
         core::error_t first_error = core::error_t::no_error();
         for (auto& f : futures) {
             auto err = co_await std::move(f);
@@ -1740,6 +1949,7 @@ namespace services::index {
         // drain what was queued.
         parked_agents_.bitcask.clear();
         parked_agents_.btree.clear();
+        parked_agents_.diskann.clear();
 
         detached_agents_t dying(resource_);
         for (auto it = dropped_table_agents_.begin(); it != dropped_table_agents_.end();) {
@@ -1752,6 +1962,9 @@ namespace services::index {
                 }
                 for (auto& agent : oid_agents.btree) {
                     dying.btree.emplace_back(std::move(agent));
+                }
+                for (auto& agent : oid_agents.diskann) {
+                    dying.diskann.emplace_back(std::move(agent));
                 }
                 it = dropped_table_agents_.erase(it);
             } else {
@@ -1773,10 +1986,10 @@ namespace services::index {
                 table_it == indexes_per_oid_.end() ? nullptr : match_index_relid(table_it->second, entry->index_oid);
             if (record != nullptr) {
                 auto [needs_sched, f] =
-                    actor_zeta::otterbrix::send<&index_agent_contract::commit_deletes>(record->address,
-                                                                                       session_id_t{},
-                                                                                       entry->txn_id,
-                                                                                       entry->commit_id);
+                    actor_zeta::otterbrix::send<&index_maintenance_contract::commit_deletes>(record->address,
+                                                                                             session_id_t{},
+                                                                                             entry->txn_id,
+                                                                                             entry->commit_id);
                 schedule_agent(record->address, needs_sched);
                 delete_futures.emplace_back(std::move(f));
                 swept_entries.emplace_back(*entry);
@@ -1941,10 +2154,10 @@ namespace services::index {
                 note_stage_insert_batch(this);
 #endif
                 auto [needs_sched, f] =
-                    actor_zeta::otterbrix::send<&index_agent_contract::stage_inserts>(target->address,
-                                                                                      session,
-                                                                                      txn_id,
-                                                                                      std::move(batch));
+                    actor_zeta::otterbrix::send<&index_maintenance_contract::stage_inserts>(target->address,
+                                                                                            session,
+                                                                                            txn_id,
+                                                                                            std::move(batch));
                 schedule_agent(target->address, needs_sched);
                 futures.emplace_back(std::move(f));
             }

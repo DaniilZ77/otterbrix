@@ -18,6 +18,8 @@ namespace components::logical_plan {
                 return catalog::indtype::hashed;
             case index_type::wildcard:
                 return catalog::indtype::wildcard;
+            case index_type::diskann:
+                return catalog::indtype::diskann;
             case index_type::no_valid:
                 return 0;
         }
@@ -36,6 +38,8 @@ namespace components::logical_plan {
                 return index_type::hashed;
             case catalog::indtype::wildcard:
                 return index_type::wildcard;
+            case catalog::indtype::diskann:
+                return index_type::diskann;
             default:
                 return index_type::no_valid;
         }
@@ -47,7 +51,8 @@ namespace components::logical_plan {
         : node_t(resource, node_type::create_index_t)
         , indexname_(std::move(indexname))
         , keys_(resource)
-        , index_type_(type) {}
+        , index_type_(type)
+        , column_types_(resource) {}
 
     index_type node_create_index_t::type() const noexcept { return index_type_; }
 
@@ -67,6 +72,8 @@ namespace components::logical_plan {
                 return "hashed";
             case index_type::wildcard:
                 return "wildcard";
+            case index_type::diskann:
+                return "diskann";
             case index_type::no_valid:
                 return "no_valid";
         }

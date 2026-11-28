@@ -401,6 +401,15 @@ namespace services::engine {
                     continue;
                 }
 
+                if (row.key_error.contains_error()) {
+                    error(log,
+                          "engine::bootstrap_indexes: index_oid={} left unregistered: {}",
+                          static_cast<unsigned>(row.oid),
+                          row.key_error.what);
+                    ++indexes_skipped_unopenable;
+                    continue;
+                }
+
                 std::pmr::set<std::uint64_t> committed_for_agent(parts.commit_ids.begin(),
                                                                  parts.commit_ids.end(),
                                                                  parts.resource);
@@ -409,7 +418,8 @@ namespace services::engine {
                                                              row.oid,
                                                              row.type,
                                                              std::move(row.keys),
-                                                             std::move(committed_for_agent));
+                                                             std::move(committed_for_agent),
+                                                             std::move(row.key_types));
                 if (wire_error.contains_error()) {
                     // Skipped rather than aborting: a full scan costs less than the engine failing to start.
                     error(log,

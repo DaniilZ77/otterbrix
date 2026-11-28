@@ -94,8 +94,7 @@ TEST_CASE("components::compute::registry::basic") {
                 REQUIRE(fn->fn_arity().num_args == 2);
                 REQUIRE(fn->fn_arity().varargs == false);
                 REQUIRE(fn->num_kernels() == 5);
-            } else if (name == "pow") {
-                // pow(base, exponent)
+            } else if (name == "pow" || name == "array_distance") {
                 REQUIRE(fn->fn_arity().num_args == 2);
             } else {
                 // sum, min, max, avg, length, abs, sqrt, cbrt, factorial

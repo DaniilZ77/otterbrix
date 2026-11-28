@@ -16,6 +16,8 @@ namespace components::operators {
                     return "Seq Scan";
                 case operator_type::index_scan:
                     return "Index Scan";
+                case operator_type::vector_index_scan:
+                    return "Vector Index Scan";
                 case operator_type::hash_join:
                     return "Hash Join";
                 case operator_type::join:

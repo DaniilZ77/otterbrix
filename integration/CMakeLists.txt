@@ -57,6 +57,7 @@ target_link_libraries(
         spdlog::spdlog
         fmt::fmt
         ${CMAKE_DL_LIBS}
+        PRIVATE otterbrix::diskann
 )
 
 add_subdirectory(c)

@@ -2,6 +2,7 @@
 
 #include "agent_disk.hpp"
 #include "disk_contract.hpp"
+#include "types/types.hpp"
 #include <actor-zeta/actor/basic_actor.hpp>
 #include <actor-zeta/actor/dispatch.hpp>
 #include <actor-zeta/actor/dispatch_traits.hpp>
@@ -280,6 +281,8 @@ namespace services::disk {
         components::catalog::oid_t table_oid;
         components::logical_plan::index_type type;
         components::logical_plan::keys_base_storage_t keys;
+        std::pmr::vector<components::types::complex_logical_type> key_types;
+        core::error_t key_error{core::error_t::no_error()};
         std::uint64_t ready_since;
 
         explicit pg_index_row_t(std::pmr::memory_resource* resource)
@@ -287,6 +290,7 @@ namespace services::disk {
             , table_oid(components::catalog::INVALID_OID)
             , type(components::logical_plan::index_type::no_valid)
             , keys(resource)
+            , key_types(resource)
             , ready_since(0) {}
     };
 

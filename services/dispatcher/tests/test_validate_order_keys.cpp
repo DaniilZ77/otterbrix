@@ -83,6 +83,21 @@ namespace {
 
 } // namespace
 
+TEST_CASE("services::dispatcher::validate_order_keys::computed_keys_keep_their_select_positions") {
+    std::pmr::synchronized_pool_resource resource;
+    auto root = validated(&resource, "SELECT a + b AS x, b, a - b AS y, a * b AS z FROM t ORDER BY y, 1, a * b, b;");
+    const auto* sort = sort_of(root);
+    REQUIRE(sort != nullptr);
+    REQUIRE(sort->expressions().size() == 4);
+    auto projection_index = [&](size_t i) {
+        return static_cast<const expressions::sort_expression_t&>(*sort->expressions()[i]).projection_index();
+    };
+    CHECK(projection_index(0) == 2);
+    CHECK(projection_index(1) == 0);
+    CHECK(projection_index(2) == 3);
+    CHECK_FALSE(projection_index(3));
+}
+
 TEST_CASE("services::dispatcher::validate_order_keys::a_constant_key_leaves_the_sort") {
     std::pmr::synchronized_pool_resource resource;
 

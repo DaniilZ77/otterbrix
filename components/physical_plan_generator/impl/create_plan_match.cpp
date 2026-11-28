@@ -3,21 +3,24 @@
 #include <algorithm>
 #include <cassert>
 #include <cstdlib>
+#include <utility>
 
 #include <components/catalog/catalog_codes.hpp>
 #include <components/expressions/compare_expression.hpp>
+#include <components/expressions/function_expression.hpp>
 #include <components/logical_plan/node_match.hpp>
 #include <components/logical_plan/param_storage.hpp>
 #include <components/physical_plan/operators/operator_having.hpp>
 #include <components/physical_plan/operators/operator_match.hpp>
 #include <components/physical_plan/operators/scan/index_scan.hpp>
 #include <components/physical_plan/operators/scan/transfer_scan.hpp>
+#include <components/physical_plan/operators/scan/vector_index_scan.hpp>
 
 namespace services::planner::impl {
 
     namespace {
-
-        namespace expr = components::expressions;
+        namespace ce = components::expressions;
+        namespace lp = components::logical_plan;
 
         // Where the indexed column lands in a fetched chunk of `projected_cols` (empty: every column), so
         // index_scan can re-read it off the row and re-apply the comparison the index answered. -1 when
@@ -56,18 +59,40 @@ namespace services::planner::impl {
             const auto& expr = match.expressions().front();
             if (context.has_table_oid(table_oid)) {
                 const auto projected_cols = scan_columns_of(context, table_oid, requested_cols);
-                if (const auto& index = match.index(); index.has_value()) {
-                    const auto& compare = static_cast<const expr::compare_expression_t&>(*expr);
-                    const auto& key = expr::as_key(index->key_on_left ? compare.left() : compare.right());
-                    const auto param_id = expr::as_parameter(index->key_on_left ? compare.right() : compare.left());
+                if (const auto& index = match.index()) {
+                    const auto& compare = static_cast<const ce::compare_expression_t&>(*expr);
+                    const auto& operand = index->key_on_left ? compare.left() : compare.right();
+                    const auto param = ce::as_parameter(index->key_on_left ? compare.right() : compare.left());
+                    if (index->preferred_type == lp::index_type::diskann) {
+                        const auto distance = ce::parse_array_distance(operand);
+                        if (!distance) {
+                            return plan_refusal(context.resource, "invalid vector search expression");
+                        }
+                        VALUE_OR_RETURN(auto types, page_types_of(context, table_oid, projected_cols));
+                        return boost::intrusive_ptr(new components::operators::vector_index_scan(
+                            context.resource,
+                            context.log.clone(),
+                            table_oid,
+                            distance->key,
+                            distance->query,
+                            index->preferred_type,
+                            projected_cols,
+                            std::move(types),
+                            cap,
+                            components::operators::vector_search_type::range,
+                            param,
+                            index->compare == ce::compare_type::lte));
+                    }
+
+                    const auto& key = ce::as_key(operand);
                     return boost::intrusive_ptr(new components::operators::index_scan(
                         context.resource,
                         context.log.clone(),
                         table_oid,
                         key,
-                        param_id,
+                        param,
                         index->compare,
-                        index->type,
+                        index->preferred_type,
                         cap,
                         projected_cols,
                         indexed_chunk_position(context, table_oid, key, projected_cols)));
@@ -76,8 +101,6 @@ namespace services::planner::impl {
                 // The scan is unlimited because operator_match filters above it; capping it could starve the
                 // filter of matching rows. operator_match's own limit is an advisory hint under operator_limit
                 // for SELECT, but the authoritative affected-row bound for DML (no operator_limit over a DML root).
-                auto match_operator = boost::intrusive_ptr(
-                    new components::operators::operator_match_t(context.resource, context.log.clone(), expr, cap));
                 VALUE_OR_RETURN(auto types, page_types_of(context, table_oid, projected_cols));
                 auto scan = boost::intrusive_ptr(
                     new components::operators::transfer_scan(context.resource,
@@ -87,8 +110,10 @@ namespace services::planner::impl {
                                                              components::logical_plan::row_cap_t::uncapped(),
                                                              projected_cols));
                 scan->set_page_types(std::move(types));
-                match_operator->set_children(std::move(scan));
-                return match_operator;
+                auto filter = boost::intrusive_ptr(
+                    new components::operators::operator_match_t(context.resource, context.log.clone(), expr, cap));
+                filter->set_children(std::move(scan));
+                return filter;
             } else {
                 return boost::intrusive_ptr(new components::operators::operator_match_t(nullptr, log_t{}, expr, cap));
             }

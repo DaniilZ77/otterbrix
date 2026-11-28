@@ -2,12 +2,13 @@
 #include "create_plan_match.hpp"
 #include "create_plan_select.hpp"
 #include "create_plan_sort.hpp"
+#include "physical_plan/operators/scan/vector_index_scan.hpp"
 #include <components/expressions/clone_expression.hpp>
 
 #include <components/catalog/catalog_codes.hpp>
 #include <components/compute/function.hpp>
 #include <components/expressions/aggregate_expression.hpp>
-#include <components/expressions/scalar_expression.hpp>
+#include <components/expressions/function_expression.hpp>
 #include <components/logical_plan/node_aggregate.hpp>
 #include <components/logical_plan/node_catalog_resolve.hpp>
 #include <components/logical_plan/node_group.hpp>
@@ -17,17 +18,19 @@
 #include <components/physical_plan/operators/operator_distinct.hpp>
 #include <components/physical_plan/operators/operator_hash_group.hpp>
 #include <components/physical_plan/operators/operator_limit.hpp>
+#include <components/physical_plan/operators/operator_match.hpp>
 #include <components/physical_plan/operators/operator_select.hpp>
 #include <components/physical_plan/operators/operator_sort.hpp>
 #include <components/physical_plan/operators/scan/transfer_scan.hpp>
 #include <components/physical_plan_generator/create_plan.hpp>
+#include <cstddef>
+#include <utility>
 
 namespace services::planner::impl {
 
     using components::logical_plan::node_type;
 
     namespace {
-        namespace ce = components::expressions;
         namespace lp = components::logical_plan;
         namespace ops = components::operators;
     } // namespace
@@ -72,6 +75,7 @@ namespace services::planner::impl {
         // Populated by the column_pruning optimizer rule; empty means read all columns.
         const auto* agg_node = static_cast<const components::logical_plan::node_aggregate_t*>(node.get());
         const auto& projected_cols = agg_node->projected_cols();
+        const auto& index = agg_node->index();
 
         // operator_limit is the single authoritative limiter; sources below only get an advisory read-cap.
 
@@ -91,22 +95,25 @@ namespace services::planner::impl {
         components::operators::operator_ptr having_op;
         components::operators::operator_ptr sort_op;
         components::operators::operator_ptr select_op;
-        components::operators::operator_ptr child_op;
+        components::operators::operator_ptr executor;
 
         for (const components::logical_plan::node_ptr& child : node->children()) {
             switch (child->type()) {
                 case node_type::limit_t:
                     break; // already handled above
                 case node_type::match_t: {
-                    // A refused WHERE refuses the aggregate: the no-table sentinel transfer_scan below would
-                    // FABRICATE a synthetic row for a table that does not exist.
-                    VALUE_OR_RETURN(
-                        match_op,
-                        create_plan_match(
-                            context,
-                            child,
-                            static_cast<const components::logical_plan::node_match_t*>(child.get())->read_cap(),
-                            projected_cols));
+                    const auto& match = static_cast<const lp::node_match_t&>(*child);
+                    if (!index) {
+                        // A refused WHERE refuses the aggregate: the no-table sentinel transfer_scan below would
+                        // FABRICATE a synthetic row for a table that does not exist.
+                        VALUE_OR_RETURN(match_op, create_plan_match(context, child, match.read_cap(), projected_cols));
+                    } else if (!match.expressions().empty()) {
+                        // The ordered index supplies the rows, so WHERE only filters them.
+                        match_op = boost::intrusive_ptr(new ops::operator_match_t(plan_resource,
+                                                                                  context.log.clone(),
+                                                                                  match.expressions().front(),
+                                                                                  match.read_cap()));
+                    }
                     break;
                 }
                 case node_type::group_t: {
@@ -122,10 +129,7 @@ namespace services::planner::impl {
                 case node_type::sort_t: {
                     VALUE_OR_RETURN(
                         sort_op,
-                        create_plan_sort(
-                            context,
-                            child,
-                            static_cast<const components::logical_plan::node_sort_t*>(child.get())->read_cap()));
+                        create_plan_sort(context, child, static_cast<const lp::node_sort_t&>(*child).read_cap()));
                     break;
                 }
                 case node_type::select_t: {
@@ -138,7 +142,7 @@ namespace services::planner::impl {
                     break;
                 }
                 default: {
-                    VALUE_OR_RETURN(child_op,
+                    VALUE_OR_RETURN(executor,
                                     create_plan(context,
                                                 function_registry,
                                                 child,
@@ -149,42 +153,54 @@ namespace services::planner::impl {
             }
         }
 
-        components::operators::operator_ptr executor;
-        if (child_op) {
-            executor = std::move(child_op);
-            if (match_op) {
-                match_op->set_children(std::move(executor));
-                executor = std::move(match_op);
-            }
-        } else {
+        if (!executor && (!match_op || index)) {
             // The base scan comes from the declaration, not the oid: INVALID_OID means both no-FROM and unresolved.
-            if (!match_op) {
-                switch (agg_node->source()) {
-                    case components::logical_plan::match_source::none:
-                        break;
-                    case components::logical_plan::match_source::table:
-                        if (!context.has_table_oid(node->table_oid())) {
-                            return unresolved_table_refusal(context.resource, agg_node->target());
-                        }
-                        break;
-                }
+            switch (agg_node->source()) {
+                case components::logical_plan::match_source::none:
+                    break;
+                case components::logical_plan::match_source::table:
+                    if (!context.has_table_oid(node->table_oid())) {
+                        return unresolved_table_refusal(context.resource, agg_node->target());
+                    }
+                    break;
             }
-            std::vector<size_t> projected_cols = relkind_projected_cols(context, node, agg_node->projected_cols());
-            if (match_op) {
-                executor = std::move(match_op);
+            auto columns = relkind_projected_cols(context, node, projected_cols);
+            VALUE_OR_RETURN(auto types, page_types_of(context, node->table_oid(), columns));
+            if (index) {
+                const auto distance = components::expressions::parse_array_distance(index->operand);
+                if (!distance) {
+                    return plan_refusal(plan_resource, "unsupported ordered index scan");
+                }
+                executor = boost::intrusive_ptr(new ops::vector_index_scan(plan_resource,
+                                                                           context.log.clone(),
+                                                                           node->table_oid(),
+                                                                           distance->key,
+                                                                           distance->query,
+                                                                           index->preferred_type,
+                                                                           std::move(columns),
+                                                                           std::move(types),
+                                                                           agg_node->read_cap(),
+                                                                           ops::vector_search_type::knn,
+                                                                           core::parameter_id_t{},
+                                                                           false));
             } else {
-                VALUE_OR_RETURN(auto types, page_types_of(context, node->table_oid(), projected_cols));
                 VALUE_OR_RETURN(auto address, storage_address_of(context, node->table_oid()));
-                auto scan = boost::intrusive_ptr(
+                auto transfer_scan = boost::intrusive_ptr(
                     new components::operators::transfer_scan(plan_resource,
                                                              node->table_oid(),
                                                              std::move(address),
                                                              full_name_of(context, node->table_oid()),
                                                              agg_node->read_cap(),
-                                                             std::move(projected_cols)));
-                scan->set_page_types(std::move(types));
-                executor = std::move(scan);
+                                                             std::move(columns)));
+                transfer_scan->set_page_types(std::move(types));
+                executor = std::move(transfer_scan);
             }
+        }
+        if (match_op) {
+            if (executor) {
+                match_op->set_children(std::move(executor));
+            }
+            executor = std::move(match_op);
         }
         if (group_op) {
             // Forwarded so zero input rows still build correctly-typed results (PostgreSQL TupleDesc model).
@@ -203,9 +219,10 @@ namespace services::planner::impl {
         const size_t output_width = select_op ? 0 : agg_node->output_width();
         if (sort_op) {
             if (output_width > 0 && !distinct_on) {
-                static_cast<components::operators::operator_sort_t*>(sort_op.get())
+                static_cast<ops::operator_sort_t*>(sort_op.get())
                     ->set_expected_output_count(output_width);
             }
+
             sort_op->set_children(std::move(executor));
             executor = std::move(sort_op);
         }

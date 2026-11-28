@@ -3,6 +3,7 @@
 #include "enrich_logical_plan.hpp"
 
 #include "resolve_type.hpp"
+#include "types/types.hpp"
 
 #include <core/executor.hpp>
 
@@ -54,6 +55,8 @@
 #include <queue>
 #include <string>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace services::dispatcher { namespace {
     using components::logical_plan::catalog_resolves_t;
@@ -1113,23 +1116,29 @@ namespace services::dispatcher { namespace {
                     break;
 
                 std::vector<components::catalog::oid_t> col_attoids;
+                std::pmr::vector<components::types::complex_logical_type> col_types(resource);
                 std::string indkey;
                 col_attoids.reserve(node->keys().size());
+                col_types.reserve(node->keys().size());
                 for (std::size_t i = 0; i < node->keys().size(); ++i) {
                     const std::string cn = node->keys()[i].as_string();
                     components::catalog::oid_t attoid = components::catalog::INVALID_OID;
+                    components::types::complex_logical_type type{};
                     for (const auto& ci : tbl->columns) {
                         if (ci.attname == cn) {
                             attoid = ci.attoid;
+                            type = ci.type;
                             break;
                         }
                     }
                     col_attoids.push_back(attoid);
+                    col_types.push_back(std::move(type));
                     if (i)
                         indkey += ",";
                     indkey += std::to_string(static_cast<unsigned>(attoid));
                 }
                 node->set_column_attoids(std::move(col_attoids));
+                node->set_column_types(std::move(col_types));
                 node->set_indkey(std::move(indkey));
                 break;
             }

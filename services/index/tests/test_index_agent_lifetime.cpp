@@ -126,7 +126,8 @@ TEST_CASE("services::index::drop_index keeps the agent alive under an outstandin
                                             kIndexOid,
                                             components::logical_plan::index_type::single,
                                             one_key(&resource),
-                                            std::pmr::set<std::uint64_t>(&resource))
+                                            std::pmr::set<std::uint64_t>(&resource),
+                                            {components::types::logical_type::BIGINT})
                       .contains_error());
     auto agents = boot.owned_btree_agents_sync();
     REQUIRE(agents.size() == 1);

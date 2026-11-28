@@ -2,7 +2,9 @@
 
 #include <components/expressions/cast_expression.hpp>
 #include <components/expressions/compare_expression.hpp>
+#include <components/expressions/function_expression.hpp>
 #include <components/expressions/scalar_expression.hpp>
+#include <components/expressions/sort_expression.hpp>
 #include <components/logical_plan/forward.hpp>
 #include <components/types/tri_bool.hpp>
 #include <components/vector/operations/apply_operator.hpp>
@@ -10,6 +12,7 @@
 
 #include <limits>
 #include <optional>
+#include <variant>
 
 namespace components::planner::optimizer {
 
@@ -326,7 +329,9 @@ namespace components::planner::optimizer {
             if (!nested) {
                 return;
             }
-            if (nested->group() == expression_group::scalar) {
+            if (nested->group() == expression_group::function) {
+                fold_expression(resource, nested, parameters, ctx);
+            } else if (nested->group() == expression_group::scalar) {
                 // Only an expression that really folded stands for its single operand; a one-operand
                 // operator the fold refused still applies it.
                 if (fold_expression(resource, nested, parameters, ctx)) {
@@ -411,6 +416,15 @@ namespace components::planner::optimizer {
             }
             if (expr->group() == expression_group::scalar) {
                 return fold_scalar(resource, static_cast<scalar_expression_t*>(expr.get()), parameters, ctx);
+            } else if (expr->group() == expression_group::function) {
+                for (auto& arg : static_cast<function_expression_t&>(*expr).args()) {
+                    promote_slot(resource, arg, parameters, ctx);
+                }
+            } else if (expr->group() == expression_group::sort) {
+                auto& sort = static_cast<sort_expression_t&>(*expr);
+                if (auto* operand = std::get_if<expression_ptr>(&sort.operand())) {
+                    fold_expression(resource, *operand, parameters, ctx);
+                }
             } else if (expr->group() == expression_group::compare) {
                 fold_compare(resource, static_cast<compare_expression_t*>(expr.get()), parameters, ctx);
                 auto* comp = static_cast<compare_expression_t*>(expr.get());
@@ -445,7 +459,8 @@ namespace components::planner::optimizer {
         }
 
         for (auto it = order.rbegin(); it != order.rend(); ++it) {
-            if ((*it)->type() != logical_plan::node_type::match_t) {
+            const auto type = (*it)->type();
+            if (type != logical_plan::node_type::match_t && type != logical_plan::node_type::sort_t) {
                 continue;
             }
             for (auto& expr : (*it)->expressions()) {

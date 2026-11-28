@@ -1,7 +1,30 @@
 #include "function_expression.hpp"
+#include "compare_expression.hpp"
 #include <sstream>
 
 namespace components::expressions {
+    std::optional<array_distance_t> parse_array_distance(const param_storage& operand) {
+        if (!is_expr(operand)) {
+            return std::nullopt;
+        }
+        const auto& expr = as_expr(operand);
+        if (!expr || expr->group() != expression_group::function) {
+            return std::nullopt;
+        }
+        const auto& call = static_cast<const function_expression_t&>(*expr);
+        const auto& args = call.args();
+        if (call.function_uid() != compute::array_distance_uid || args.size() != 2) {
+            return std::nullopt;
+        }
+        if (is_key(args[0]) && is_parameter(args[1])) {
+            return array_distance_t{as_key(args[0]), as_parameter(args[1])};
+        }
+        if (is_parameter(args[0]) && is_key(args[1])) {
+            return array_distance_t{as_key(args[1]), as_parameter(args[0])};
+        }
+        return std::nullopt;
+    }
+
     function_expression_t::function_expression_t(std::pmr::memory_resource* resource, function_qualified_name_t&& name)
         : expression_i(expression_group::function, key_t{resource})
         , name_(std::move(name))

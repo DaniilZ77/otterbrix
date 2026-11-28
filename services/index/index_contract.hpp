@@ -1,6 +1,7 @@
 #pragma once
 
 #include "index_types.hpp"
+#include "types/types.hpp"
 
 #include <actor-zeta/actor/address.hpp>
 #include <actor-zeta/actor/dispatch_traits.hpp>
@@ -19,9 +20,10 @@
 #include <components/vector/data_chunk.hpp>
 
 #include <core/result_wrapper.hpp>
+#include <cstdint>
+#include <vector>
 
 namespace services::index {
-
     using session_id_t = components::session::session_id_t;
     using transaction_data = components::table::transaction_data;
     using execution_context_t = components::execution_context_t;
@@ -84,7 +86,8 @@ namespace services::index {
                                                   components::index::keys_base_storage_t keys,
                                                   components::logical_plan::index_type type,
                                                   components::graph_execution_context context,
-                                                  uint64_t built_compact_epoch);
+                                                  uint64_t built_compact_epoch,
+                                                  std::pmr::vector<components::types::complex_logical_type> key_types);
         unique_future<void>
         drop_index(session_id_t session, components::catalog::oid_t table_oid, components::catalog::oid_t index_oid);
 
@@ -147,6 +150,29 @@ namespace services::index {
                                                        uint64_t txn_id,
                                                        components::graph_execution_context context);
 
+        // Zero opens a kNN search. Pass the returned cursor to resume, with defaults for the remaining
+        // arguments. A zero cursor in the reply marks the final batch, even when it contains rows.
+        unique_future<core::result_wrapper_t<vector_search_batch_t>>
+        knn_search(session_id_t session,
+                   uint64_t cursor_id,
+                   components::catalog::oid_t table_oid,
+                   components::index::keys_base_storage_t keys,
+                   components::logical_plan::index_type preferred_type,
+                   components::vector::vector_t query,
+                   uint64_t txn_id,
+                   bool hides_own_deletes);
+        unique_future<core::result_wrapper_t<vector_search_batch_t>>
+        range_search(session_id_t session,
+                     components::catalog::oid_t table_oid,
+                     components::index::keys_base_storage_t keys,
+                     components::logical_plan::index_type preferred_type,
+                     components::vector::vector_t query,
+                     double radius,
+                     bool inclusive,
+                     uint64_t txn_id,
+                     bool hides_own_deletes);
+        unique_future<void> close_vector_cursor(session_id_t session, uint64_t cursor_id);
+
         using dispatch_traits = actor_zeta::dispatch_traits<&index_contract::register_collection,
                                                             &index_contract::unregister_collection,
                                                             &index_contract::insert_rows,
@@ -172,7 +198,10 @@ namespace services::index {
                                                             &index_contract::mark_table_dropped,
                                                             &index_contract::table_dropped_committed,
                                                             &index_contract::abort_transaction,
-                                                            &index_contract::apply_wal_record_for_index>;
+                                                            &index_contract::apply_wal_record_for_index,
+                                                            &index_contract::knn_search,
+                                                            &index_contract::range_search,
+                                                            &index_contract::close_vector_cursor>;
 
         index_contract() = delete;
     };

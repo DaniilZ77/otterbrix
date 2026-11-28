@@ -2,6 +2,7 @@
 
 #include "optimizer/rules/column_pruning.hpp"
 #include "optimizer/rules/constant_folding.hpp"
+#include "optimizer/rules/diskann_optimize_scan.hpp"
 #include "optimizer/rules/drop_redundant_distinct.hpp"
 #include "optimizer/rules/eager_aggregation.hpp"
 #include "optimizer/rules/hash_join.hpp"
@@ -72,11 +73,9 @@ namespace components::planner {
         // pushdown_filter/rewrite_hash_joins so it sees the settled match/join shape.
         node = optimizer::pushdown_limit(resource, std::move(node));
 
-        // The index is chosen here, before the executor offers blocks to the tables' storages: a stamped WHERE
-        // ends a block. Before prune_columns, which only rebases the key's path, never its name.
         optimizer::select_indexes(node, indexes);
 
-        // Column pruning runs LAST — after pushdown_filter has relocalized any
+        // Column pruning runs after pushdown_filter has relocalized any
         // single-table filters below the join and rewrite_hash_joins has settled the
         // join shape (equi-key stamp). Running it earlier would
         // race those restructurings, which shift merged schemas and the
@@ -84,6 +83,8 @@ namespace components::planner {
         // final, so the narrowed scans and the keys rebased onto them stay consistent.
         optimizer::prune_columns(node);
 
+        // Pruning still needs the ORDER BY expression to see the indexed column.
+        optimizer::diskann_optimize_scan(node, indexes);
         return node;
     }
 

@@ -2,6 +2,7 @@
 
 #include "expression.hpp"
 #include "key.hpp"
+#include <optional>
 
 namespace components::expressions {
 
@@ -27,11 +28,16 @@ namespace components::expressions {
         size_t ordinal() const noexcept { return ordinal_; }
         void set_ordinal(size_t ordinal) noexcept { ordinal_ = ordinal; }
 
+        // SELECT slot that reads this computed sort key.
+        std::optional<size_t> projection_index() const noexcept { return projection_index_; }
+        void set_projection_index(std::optional<size_t> index) noexcept { projection_index_ = index; }
+
     private:
         param_storage operand_;
         sort_order order_;
         sort_null_order null_order_;
         size_t ordinal_{0};
+        std::optional<size_t> projection_index_;
 
         hash_t hash_impl() const final;
         std::string to_string_impl() const final;

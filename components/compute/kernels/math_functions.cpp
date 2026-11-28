@@ -5,6 +5,7 @@
 #include <components/vector/vector_operations.hpp>
 
 #include <cmath>
+#include <span>
 
 using namespace components::compute;
 using namespace components::types;
@@ -119,6 +120,58 @@ namespace {
             types.emplace_back(type);
         }
         return types;
+    }
+
+    template<typename T>
+    core::error_t array_distance_into(const data_chunk_t& inputs, vector_t& output) {
+        const auto& left = inputs.data[0];
+        const auto& right = inputs.data[1];
+        const auto dimensions = left.type().extension_as<array_logical_type_extension>()->size();
+        auto* dst = output.data<double>();
+        for (uint64_t row = 0; row < inputs.size(); ++row) {
+            if (left.is_null(row) || right.is_null(row)) {
+                output.set_null(row, true);
+                continue;
+            }
+            T sum{};
+            for (size_t i = 0; i < dimensions; ++i) {
+                const auto a = left.resolve_nested_element(row, std::span{&i, 1}, 0);
+                const auto b = right.resolve_nested_element(row, std::span{&i, 1}, 0);
+                if (a.is_null || b.is_null) {
+                    return core::error_t{core::error_code_t::invalid_parameter,
+                                         std::pmr::string{"array_distance encountered a NULL coordinate",
+                                                          output.resource()}};
+                }
+                const auto diff = a.leaf->get_value<T>(a.index) - b.leaf->get_value<T>(b.index);
+                sum += diff * diff;
+            }
+            dst[row] = std::sqrt(static_cast<double>(sum));
+        }
+        return core::error_t::no_error();
+    }
+
+    core::error_t vector_array_distance(kernel_context&, const data_chunk_t& inputs, vector_t& output) {
+        const auto& left = inputs.data[0].type();
+        const auto& right = inputs.data[1].type();
+        if (left.type() == logical_type::NA || right.type() == logical_type::NA) {
+            for (uint64_t row = 0; row < inputs.size(); ++row) {
+                output.set_null(row, true);
+            }
+            return core::error_t::no_error();
+        }
+        if (left.type() == logical_type::ARRAY && left == right) {
+            switch (left.child_type().type()) {
+                case logical_type::FLOAT:
+                    return array_distance_into<float>(inputs, output);
+                case logical_type::DOUBLE:
+                    return array_distance_into<double>(inputs, output);
+                default:
+                    break;
+            }
+        }
+        return core::error_t{core::error_code_t::datatype_mismatch,
+                             std::pmr::string{"array_distance expects matching FLOAT or DOUBLE arrays",
+                                              output.resource()}};
     }
 
     core::error_t vector_pow(kernel_context&, const data_chunk_t& inputs, vector_t& output) {
@@ -257,6 +310,24 @@ namespace {
 } // namespace
 
 namespace components::compute {
+
+    void register_array_distance(function_registry_t& r) {
+        auto* resource = r.resource();
+        function_doc doc{resource, "Euclidean distance", "array_distance(left, right)", {"left", "right"}, false};
+        auto fn = core::pmr::make_polymorphic_unique<vector_function>(
+            resource, "array_distance", arity::binary(), doc, size_t{1}, volatility_t::immutable);
+        const complex_logical_type array{logical_type::ARRAY};
+        std::pmr::vector<parameter_type> parameters{
+            {parameter_type::variable(0, {{array}, resource}), parameter_type::variable(0, {{array}, resource})},
+            resource};
+        std::pmr::vector<output_type> results{{output_type::fixed(complex_logical_type{logical_type::DOUBLE})},
+                                              resource};
+        kernel_signature_t sig{function_type_t::vector, std::move(parameters), std::move(results)};
+        [[maybe_unused]] const auto added =
+            fn->add_kernel(resource, vector_kernel(std::move(sig), vector_array_distance));
+        assert(!added.contains_error());
+        r.add_builtin(std::move(fn));
+    }
 
     // WARNING: uid and signature must mirror the DEFAULT_FUNCTIONS "abs" entry in function.hpp
     void register_math_functions(function_registry_t& r) {

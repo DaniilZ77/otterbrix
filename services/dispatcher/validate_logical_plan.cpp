@@ -10,6 +10,7 @@
 #include "logical_plan/node_insert_on_conflict.hpp"
 #include "logical_plan/node_update.hpp"
 #include "resolve_function.hpp"
+#include "types/types.hpp"
 #include "validation/resolve_expression.hpp"
 
 #include <atomic>
@@ -863,7 +864,8 @@ namespace services::dispatcher {
                 }
                 return left_key.path() == right_key.path();
             };
-            auto output_operand = [&](size_t index, param_storage& operand) -> core::result_wrapper_t<bool> {
+            auto output_operand = [&](size_t index, sort_expression_t& sort_key) -> core::result_wrapper_t<bool> {
+                auto& operand = sort_key.operand();
                 if (!select) {
                     const auto& column = incoming[index];
                     components::expressions::key_t key{resource,
@@ -898,6 +900,7 @@ namespace services::dispatcher {
                 components::expressions::key_t reference{resource, column->key().as_string()};
                 reference.set_path(single_path(resource, width + computed.size() - 1));
                 column = make_scalar_expression(resource, scalar_type::get_field, reference);
+                sort_key.set_projection_index(index);
                 keep_computed_keys = true;
                 return true;
             };
@@ -927,7 +930,7 @@ namespace services::dispatcher {
                         if (sort_key->ordinal() > visible) {
                             return position_out_of_range(resource);
                         }
-                        VALUE_OR_RETURN(auto kept, output_operand(sort_key->ordinal() - 1, sort_key->operand()));
+                        VALUE_OR_RETURN(auto kept, output_operand(sort_key->ordinal() - 1, *sort_key));
                         if (!kept) {
                             entry = nullptr;
                             continue;
@@ -940,7 +943,7 @@ namespace services::dispatcher {
                         if (select && is_bare_name(key)) {
                             VALUE_OR_RETURN(auto found, find_output_by_name(resource, key, visible, name_of, same));
                             if (found.has_value()) {
-                                VALUE_OR_RETURN(auto kept, output_operand(*found, sort_key->operand()));
+                                VALUE_OR_RETURN(auto kept, output_operand(*found, *sort_key));
                                 if (!kept) {
                                     entry = nullptr;
                                 }
@@ -975,7 +978,7 @@ namespace services::dispatcher {
                         continue;
                     }
                     if (same_column.has_value()) {
-                        VALUE_OR_RETURN(auto kept, output_operand(*same_column, sort_key->operand()));
+                        VALUE_OR_RETURN(auto kept, output_operand(*same_column, *sort_key));
                         if (!kept) {
                             entry = nullptr;
                         }
@@ -3658,13 +3661,22 @@ namespace services::dispatcher {
                 }
                 auto& keys = idx_node->keys();
                 // The encoders below have no error channel (abort in Debug, wrong rows under NDEBUG).
-                const bool ordered_index = idx_node->type() != components::logical_plan::index_type::hashed;
+                const bool ordered_index = idx_node->type() == components::logical_plan::index_type::single;
+                const bool vector_index = idx_node->type() == components::logical_plan::index_type::diskann;
                 for (auto& key : keys) {
                     auto key_res = validation::validate_key(resource, key, &table_schema, nullptr, context.column_uses);
                     if (key_res.has_error()) {
                         return key_res.convert_error<named_schema>();
                     }
                     const auto& key_type = key_res.value().front().type;
+                    if (vector_index) {
+                        if (key_type.type() != components::types::logical_type::ARRAY ||
+                            key_type.child_type() != components::types::logical_type::FLOAT) {
+                            return core::error_t{core::error_code_t::undefined_object,
+                                                 std::pmr::string{"DiskANN requires an ARRAY of FLOAT values", resource}};
+                        }
+                        continue;
+                    }
                     if (!components::index::codec::is_representable_index_key_type(key_type.type(), ordered_index)) {
                         std::string message = "CREATE INDEX: key '" + key.as_string() + "' has type " +
                                               components::catalog::describe_type(key_type) +

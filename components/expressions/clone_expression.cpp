@@ -88,6 +88,7 @@ namespace components::expressions {
                                                  src->order(),
                                                  src->null_order());
                 sort->set_ordinal(src->ordinal());
+                sort->set_projection_index(src->projection_index());
                 copy = std::move(sort);
                 copy->key() = key_t{src->key(), resource};
                 break;

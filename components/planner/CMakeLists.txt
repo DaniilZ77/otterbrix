@@ -7,6 +7,7 @@ set(SOURCE_${PROJECT_NAME}
         prepared_expansion.cpp
         optimizer/rules/constant_folding.cpp
         optimizer/rules/column_pruning.cpp
+        optimizer/rules/diskann_optimize_scan.cpp
         optimizer/rules/drop_redundant_distinct.cpp
         optimizer/rules/eager_aggregation.cpp
         optimizer/rules/promote_cross_join.cpp

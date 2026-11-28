@@ -12,6 +12,7 @@ set(${PROJECT_NAME}_SOURCES
         operators/operator_lateral_join.cpp
 
         operators/scan/index_scan.cpp
+        operators/scan/vector_index_scan.cpp
         operators/scan/transfer_scan.cpp
         operators/scan/guard_chunk.cpp
 

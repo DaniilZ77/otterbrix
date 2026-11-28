@@ -7,6 +7,7 @@ set_property(TARGET otterbrix_pmr PROPERTY EXPORT_NAME pmr)
 
 
 add_subdirectory(b_plus_tree)
+add_subdirectory(diskann)
 add_subdirectory(date)
 add_subdirectory(regex)
 add_subdirectory(spinlock)

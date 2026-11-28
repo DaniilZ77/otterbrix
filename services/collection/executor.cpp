@@ -765,9 +765,11 @@ namespace services::collection::executor {
             if (!components::logical_plan::may_be_in_a_block(node.type())) {
                 return {false, nullptr};
             }
-            // A WHERE an index answers is read through the index, never offered.
-            if (node.type() == node_type::match_t &&
-                static_cast<const components::logical_plan::node_match_t&>(node).index().has_value()) {
+            // A local index supplies the rows for this block.
+            if ((node.type() == node_type::match_t &&
+                 static_cast<const components::logical_plan::node_match_t&>(node).index().has_value()) ||
+                (node.type() == node_type::aggregate_t &&
+                 static_cast<const components::logical_plan::node_aggregate_t&>(node).index().has_value())) {
                 return {false, nullptr};
             }
             block_reach_t reach;

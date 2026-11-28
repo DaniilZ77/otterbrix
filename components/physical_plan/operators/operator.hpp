@@ -34,6 +34,7 @@ namespace components::operators {
         having,
         transfer_scan,
         index_scan,
+        vector_index_scan,
         insert,
         insert_on_conflict,
         remove,

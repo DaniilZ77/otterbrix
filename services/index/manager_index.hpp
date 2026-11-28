@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/result_wrapper.hpp"
+#include "diskann_index_agent.hpp"
 #include "index_contract.hpp"
 
 #include <actor-zeta.hpp>
@@ -14,6 +16,8 @@
 #include "bitcask_index_agent.hpp"
 #include "btree_index_agent.hpp"
 #include "index_agent_contract.hpp"
+#include "index_types.hpp"
+#include "types/types.hpp"
 #include <atomic>
 #include <boost/lockfree/queue.hpp>
 #include <chrono>
@@ -23,6 +27,7 @@
 #include <components/logical_plan/node_create_index.hpp>
 #include <condition_variable>
 #include <core/file/local_file_system.hpp>
+#include <cstdint>
 #include <limits>
 #include <list>
 #include <mutex>
@@ -32,6 +37,8 @@
 #include <components/configuration/configuration.hpp>
 #include <set>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace services::index {
 
@@ -78,8 +85,7 @@ namespace services::index {
                                                     const components::index::keys_base_storage_t& keys,
                                                     components::logical_plan::index_type type);
 
-    // Untyped lookup picks the ordered index first: an unordered index refuses a range predicate
-    // an ordered twin could answer.
+    // Untyped lookup prefers ordered indexes and excludes DiskANN, which requires an explicit request.
     [[nodiscard]] const index_record_t* match_index(const index_records_t& records,
                                                     const components::index::keys_base_storage_t& keys);
 
@@ -196,7 +202,8 @@ namespace services::index {
                                                   components::index::keys_base_storage_t keys,
                                                   components::logical_plan::index_type type,
                                                   components::graph_execution_context context,
-                                                  uint64_t built_compact_epoch);
+                                                  uint64_t built_compact_epoch,
+                                                  std::pmr::vector<components::types::complex_logical_type> key_types);
         unique_future<void>
         drop_index(session_id_t session, components::catalog::oid_t table_oid, components::catalog::oid_t index_oid);
 
@@ -220,6 +227,28 @@ namespace services::index {
                                    uint64_t txn_id,
                                    bool hides_own_deletes,
                                    components::graph_execution_context context);
+
+        // Only kNN may return a cursor. Range returns every match in one reply.
+        unique_future<core::result_wrapper_t<vector_search_batch_t>>
+        knn_search(session_id_t session,
+                   uint64_t cursor_id,
+                   components::catalog::oid_t table_oid,
+                   components::index::keys_base_storage_t keys,
+                   components::logical_plan::index_type preferred_type,
+                   components::vector::vector_t query,
+                   uint64_t txn_id,
+                   bool hides_own_deletes);
+        unique_future<core::result_wrapper_t<vector_search_batch_t>>
+        range_search(session_id_t session,
+                     components::catalog::oid_t table_oid,
+                     components::index::keys_base_storage_t keys,
+                     components::logical_plan::index_type preferred_type,
+                     components::vector::vector_t query,
+                     double radius,
+                     bool inclusive,
+                     uint64_t txn_id,
+                     bool hides_own_deletes);
+        unique_future<void> close_vector_cursor(session_id_t session, uint64_t cursor_id);
 
         unique_future<core::error_t> flush_all_indexes(session_id_t session);
 
@@ -272,7 +301,10 @@ namespace services::index {
                                                        &manager_index_t::mark_table_dropped,
                                                        &manager_index_t::table_dropped_committed,
                                                        &manager_index_t::abort_transaction,
-                                                       &manager_index_t::apply_wal_record_for_index>;
+                                                       &manager_index_t::apply_wal_record_for_index,
+                                                       &manager_index_t::knn_search,
+                                                       &manager_index_t::range_search,
+                                                       &manager_index_t::close_vector_cursor>;
 
     private:
 #ifdef DEV_MODE
@@ -291,7 +323,8 @@ namespace services::index {
                                                          components::catalog::oid_t index_oid,
                                                          components::logical_plan::index_type type,
                                                          components::index::keys_base_storage_t keys,
-                                                         std::pmr::set<std::uint64_t> commit_ids);
+                                                         std::pmr::set<std::uint64_t> commit_ids,
+                                                         std::pmr::vector<components::types::complex_logical_type> key_types);
 
         void bootstrap_dropped_sync(components::catalog::oid_t oid, uint64_t delete_id);
 
@@ -307,6 +340,20 @@ namespace services::index {
         uint64_t btree_flush_threshold_{1000};
 
         std::pmr::unordered_map<components::catalog::oid_t, index_records_t> indexes_per_oid_;
+
+        struct vector_cursor_t {
+            actor_zeta::address_t agent;
+            uint64_t built_compact_epoch;
+            uint64_t agent_cursor_id{0}; // Local to the agent, zero while opening.
+        };
+        core::result_wrapper_t<const index_record_t*>
+        find_vector_index(components::catalog::oid_t table_oid,
+                          const components::index::keys_base_storage_t& keys,
+                          components::logical_plan::index_type preferred_type) const;
+        core::result_wrapper_t<vector_search_batch_t>
+        finish_vector_batch(uint64_t cursor_id, core::result_wrapper_t<vector_search_batch_t> result);
+        std::pmr::unordered_map<uint64_t, vector_cursor_t> vector_cursors_;
+        uint64_t next_cursor_id_{1};
 
         std::pmr::unordered_map<components::catalog::oid_t, uint64_t> dropped_table_agents_;
 
@@ -359,16 +406,19 @@ namespace services::index {
         // the pool, so erasing through a common base would free the wrong size.
         std::pmr::vector<bitcask_index_agent_ptr> bitcask_agents_owned_;
         std::pmr::vector<btree_index_agent_ptr> btree_agents_owned_;
+        std::pmr::vector<diskann_index_agent_ptr> diskann_agents_owned_;
 
         struct detached_agents_t {
             std::pmr::vector<bitcask_index_agent_ptr> bitcask;
             std::pmr::vector<btree_index_agent_ptr> btree;
+            std::pmr::vector<diskann_index_agent_ptr> diskann;
 
             explicit detached_agents_t(std::pmr::memory_resource* resource)
                 : bitcask(resource)
-                , btree(resource) {}
+                , btree(resource)
+                , diskann(resource) {}
 
-            [[nodiscard]] bool empty() const noexcept { return bitcask.empty() && btree.empty(); }
+            [[nodiscard]] bool empty() const noexcept { return bitcask.empty() && btree.empty() && diskann.empty(); }
         };
 
         // A detached agent keeps its own mailbox. Destroying it while something is still queued makes
@@ -392,7 +442,8 @@ namespace services::index {
         spawn_disk_agent(components::catalog::oid_t table_oid,
                          components::catalog::oid_t index_oid,
                          components::logical_plan::index_type type,
-                         std::pmr::set<std::uint64_t> commit_ids);
+                         std::pmr::set<std::uint64_t> commit_ids,
+                         const components::types::complex_logical_type& key_type);
 
         // Agents are matched by asking each one which table it serves, so there is no second map to disagree with.
         [[nodiscard]] detached_agents_t detach_table_agents(components::catalog::oid_t table_oid);
@@ -443,8 +494,10 @@ namespace services::index {
                                                          components::catalog::oid_t index_oid,
                                                          components::logical_plan::index_type type,
                                                          components::index::keys_base_storage_t keys,
-                                                         std::pmr::set<std::uint64_t> commit_ids) {
-            return manager_.bootstrap_index_sync(table_oid, index_oid, type, std::move(keys), std::move(commit_ids));
+                                                         std::pmr::set<std::uint64_t> commit_ids,
+                                                         std::pmr::vector<components::types::complex_logical_type> key_types) {
+            return manager_.bootstrap_index_sync(
+                table_oid, index_oid, type, std::move(keys), std::move(commit_ids), std::move(key_types));
         }
         void bootstrap_dropped_sync(components::catalog::oid_t oid, uint64_t delete_id) {
             manager_.bootstrap_dropped_sync(oid, delete_id);

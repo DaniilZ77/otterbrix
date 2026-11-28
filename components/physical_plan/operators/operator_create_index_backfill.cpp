@@ -34,10 +34,12 @@ namespace components::operators {
         std::pmr::vector<components::expressions::key_t> keys,
         components::catalog::oid_t table_oid,
         components::catalog::oid_t index_oid,
-        std::string indkey)
+        std::string indkey,
+        std::pmr::vector<components::types::complex_logical_type> key_types)
         : read_write_operator_t(resource, std::move(log), operator_type::create_collection)
         , index_type_(index_type)
         , keys_(std::move(keys))
+        , key_types_(std::move(key_types))
         , table_oid_(table_oid)
         , index_oid_(index_oid)
         , indkey_(std::move(indkey)) {}
@@ -80,7 +82,8 @@ namespace components::operators {
                                                       keys_,
                                                       index_type_,
                                                       ctx->execution_context,
-                                                      built_compact_epoch);
+                                                      built_compact_epoch,
+                                                      key_types_);
         auto create_error = co_await std::move(ixf);
 
         if (create_error.contains_error()) {

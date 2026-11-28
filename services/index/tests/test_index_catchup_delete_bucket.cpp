@@ -157,7 +157,8 @@ TEST_CASE("services::index::a CREATE INDEX catchup delete never shrinks the buil
                                             kIndexOid,
                                             components::logical_plan::index_type::single,
                                             one_key(&resource),
-                                            std::pmr::set<std::uint64_t>(&resource))
+                                            std::pmr::set<std::uint64_t>(&resource),
+                                            {components::types::logical_type::BIGINT})
                       .contains_error());
     auto agents = boot.owned_btree_agents_sync();
     REQUIRE(agents.size() == 1);
@@ -261,7 +262,8 @@ TEST_CASE("services::index::the horizon does not erase what a CREATE INDEX catch
                                             kIndexOid,
                                             components::logical_plan::index_type::single,
                                             one_key(&resource),
-                                            std::pmr::set<std::uint64_t>(&resource))
+                                            std::pmr::set<std::uint64_t>(&resource),
+                                            {components::types::logical_type::BIGINT})
                       .contains_error());
     auto agents = boot.owned_btree_agents_sync();
     REQUIRE(agents.size() == 1);

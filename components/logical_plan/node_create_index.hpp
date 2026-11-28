@@ -1,6 +1,7 @@
 #pragma once
 
 #include "node.hpp"
+#include "types/types.hpp"
 #include <components/base/identifier_types.hpp>
 #include <components/catalog/catalog_oids.hpp>
 #include <components/expressions/key.hpp>
@@ -18,6 +19,7 @@ namespace components::logical_plan {
         multikey,
         hashed,
         wildcard,
+        diskann,
         no_valid = 255
     };
 
@@ -51,6 +53,9 @@ namespace components::logical_plan {
         const std::vector<components::catalog::oid_t>& column_attoids() const noexcept { return column_attoids_; }
         void set_column_attoids(std::vector<components::catalog::oid_t> v) noexcept { column_attoids_ = std::move(v); }
 
+        const std::pmr::vector<types::complex_logical_type>& column_types() const noexcept { return column_types_; }
+        void set_column_types(std::pmr::vector<types::complex_logical_type> v) noexcept { column_types_ = std::move(v); }
+
         const std::string& indkey() const noexcept { return indkey_; }
         void set_indkey(std::string s) noexcept { indkey_ = std::move(s); }
 
@@ -67,6 +72,7 @@ namespace components::logical_plan {
         components::catalog::oid_t index_oid_{components::catalog::INVALID_OID};
         components::catalog::oid_t name_conflict_oid_{components::catalog::INVALID_OID};
         std::vector<components::catalog::oid_t> column_attoids_;
+        std::pmr::vector<types::complex_logical_type> column_types_;
         std::string indkey_;
     };
 

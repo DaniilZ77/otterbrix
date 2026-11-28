@@ -1,5 +1,6 @@
 #include "index_selection.hpp"
 
+#include <components/expressions/function_expression.hpp>
 #include <components/logical_plan/node_match.hpp>
 
 namespace components::planner::optimizer {
@@ -41,24 +42,34 @@ namespace components::planner::optimizer {
             if (compare.is_union() || compare.do_not_fold() || !an_index_reads(compare.type())) {
                 return;
             }
-            bool key_on_left = true;
-            if (ce::is_key(compare.left()) && ce::is_parameter(compare.right())) {
-                key_on_left = true;
-            } else if (ce::is_parameter(compare.left()) && ce::is_key(compare.right())) {
-                key_on_left = false;
-            } else {
+
+            const bool key_on_left = ce::is_parameter(compare.right());
+            if (!key_on_left && !ce::is_parameter(compare.left())) {
                 return;
             }
-            const auto& key = ce::as_key(key_on_left ? compare.left() : compare.right());
-            if (!indexes.has_index_on(oid, key)) {
-                return;
-            }
-            if (is_range(compare.type()) && !indexes.has_index_on_with_other_type(oid, key, lp::index_type::hashed)) {
-                return;
-            }
+
+            const auto& operand = key_on_left ? compare.left() : compare.right();
             const auto read = key_on_left ? compare.type() : mirror_compare(compare.type());
-            match.set_index(
-                lp::index_choice_t{key_on_left, read, indexes.preferred_index_type_for_compare(oid, key, read)});
+            if (!ce::is_key(operand)) {
+                if (read != ce::compare_type::lt && read != ce::compare_type::lte) {
+                    return;
+                }
+                const auto distance = ce::parse_array_distance(operand);
+                if (!distance || !indexes.has_index_on(oid, distance->key, lp::index_type::diskann)) {
+                    return;
+                }
+                match.set_index({key_on_left, read, lp::index_type::diskann});
+                return;
+            }
+
+            const auto& key = ce::as_key(operand);
+            const bool supported = is_range(read)
+                                       ? indexes.has_ordered_index_on(oid, key)
+                                       : indexes.has_index_on_with_other_type(oid, key, lp::index_type::diskann);
+            if (!supported) {
+                return;
+            }
+            match.set_index({key_on_left, read, indexes.preferred_index_type_for_compare(oid, key, read)});
         }
 
         void walk(const lp::node_ptr& node, const lp::index_facts_t& indexes) {

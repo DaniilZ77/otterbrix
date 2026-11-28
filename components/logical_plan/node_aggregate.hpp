@@ -6,9 +6,16 @@
 
 #include <components/expressions/key.hpp>
 
+#include <optional>
+#include <utility>
 #include <vector>
 
 namespace components::logical_plan {
+
+    struct index_order_t {
+        index_type preferred_type;
+        expressions::param_storage operand;
+    };
 
     class node_aggregate_t final : public node_t {
     public:
@@ -38,6 +45,10 @@ namespace components::logical_plan {
         void set_read_cap(const row_cap_t& read_cap) noexcept { read_cap_ = read_cap; }
         const row_cap_t& read_cap() const noexcept { return read_cap_; }
 
+        // Set when the optimizer removes the sort in favor of an ordered index scan.
+        void set_index(index_order_t choice) noexcept { index_.emplace(std::move(choice)); }
+        const std::optional<index_order_t>& index() const noexcept { return index_; }
+
         void set_distinct_on_read_cap(const row_cap_t& read_cap) noexcept { distinct_on_read_cap_ = read_cap; }
         const row_cap_t& distinct_on_read_cap() const noexcept { return distinct_on_read_cap_; }
 
@@ -57,6 +68,7 @@ namespace components::logical_plan {
         std::pmr::vector<expressions::key_t> distinct_on_keys_;
         std::vector<size_t> projected_cols_;
         row_cap_t read_cap_{};
+        std::optional<index_order_t> index_;
         row_cap_t distinct_on_read_cap_{};
         size_t output_width_{0};
         hash_t hash_impl() const override;
