@@ -108,6 +108,10 @@ target_include_directories(
         ${CMAKE_SOURCE_DIR}
 )
 
+if(OTTERBRIX_WITH_DISKANN)
+    target_link_libraries(otterbrix_${PROJECT_NAME} PRIVATE otterbrix::diskann)
+endif()
+
 if (DEV_MODE)
     add_definitions(-DDEV_MODE)
     add_subdirectory(disk/tests)

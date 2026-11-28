@@ -36,6 +36,7 @@ option(EXAMPLE "Example" OFF)
 option(ALLOW_BENCHMARK "Allow benchmark" OFF)
 option(BUILD_PYTHON "Build Python bindings" OFF)
 option(CONAN_EXPERIMENTAL_INCLUDE "CONAN EXPERIMENT INCLUDE" ON)
+option(OTTERBRIX_WITH_DISKANN "Build the pinned C++ IP-DiskANN backend (Linux x86-84)" OFF)
 
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 add_definitions(-D_GNU_SOURCE)
