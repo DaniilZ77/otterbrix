@@ -99,7 +99,8 @@ template <typename T> class InMemQueryScratch : public AbstractScratch<T>
     uint32_t _R;
     uint32_t _maxc;
 
-    // _pool stores all neighbors explored from best_L_nodes.
+    // _pool stores neighbors explored from best_L_nodes during index updates.
+    // Resumable searches use it to keep candidates that did not fit in best_L_nodes.
     // Usually around L+R, but could be higher.
     // Initialized to 3L+R for some slack, expands as needed.
     std::vector<Neighbor> _pool;

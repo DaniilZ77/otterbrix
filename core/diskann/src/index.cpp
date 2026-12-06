@@ -3,8 +3,11 @@
 
 #include <omp.h>
 
+#include <stdexcept>
 #include <type_traits>
+#include <vector>
 
+#include "ann_exception.h"
 #include "boost/dynamic_bitset.hpp"
 #include "index_factory.h"
 #include "memory_mapper.h"
@@ -27,6 +30,85 @@
 
 namespace diskann
 {
+template <typename T, typename TagT, typename LabelT>
+Index<T, TagT, LabelT>::Iterator::Iterator(Index<T, TagT, LabelT>& index, const T *query, const uint32_t L)
+    : _index(&index), _scratch_manager(index._query_scratch), _scratch(_scratch_manager.scratch_space()), _L(L)
+{
+    if (!index._enable_tags)
+        throw std::invalid_argument("Index::Iterator requires tags to be enabled");
+    if (L == 0)
+        throw std::invalid_argument("Index::Iterator requires L > 0");
+    if (query == nullptr)
+        throw std::invalid_argument("Index::Iterator requires a query");
+
+    if (L > _scratch->get_L())
+        _scratch->resize_for_new_L(L);
+
+    {
+        std::shared_lock<std::shared_timed_mutex> update_lock(index._update_lock);
+        index._data_store->preprocess_query(query, _scratch);
+        const auto init_ids = index.get_init_ids();
+        const std::vector<LabelT> unused_filter_label;
+        index.iterate_to_fixed_point(_scratch, L, init_ids, false, unused_filter_label, true, true);
+    }
+    find_next();
+}
+
+template <typename T, typename TagT, typename LabelT>
+bool Index<T, TagT, LabelT>::Iterator::has_value() const
+{
+    return _current_location.has_value();
+}
+
+template <typename T, typename TagT, typename LabelT>
+auto Index<T, TagT, LabelT>::Iterator::operator*() const -> TagT
+{
+    if (!_current_location)
+        throw std::out_of_range("Index::Iterator is exhausted");
+
+    std::shared_lock<std::shared_timed_mutex> lock(_index->_tag_lock);
+    TagT tag{};
+    if (!_index->_location_to_tag.try_get(*_current_location, tag))
+        throw std::out_of_range("Index::Iterator point was removed");
+    return tag;
+}
+
+template <typename T, typename TagT, typename LabelT>
+auto Index<T, TagT, LabelT>::Iterator::operator++() -> Iterator &
+{
+    if (_current_location)
+    {
+        _scratch->best_l_nodes().pop();
+        find_next();
+    }
+    return *this;
+}
+
+template <typename T, typename TagT, typename LabelT>
+void Index<T, TagT, LabelT>::Iterator::find_next()
+{
+
+    _current_location.reset();
+    std::shared_lock<std::shared_timed_mutex> update_lock(_index->_update_lock);
+    auto &candidates = _scratch->best_l_nodes();
+    const std::vector<uint32_t> no_init_ids;
+    const std::vector<LabelT> no_filters;
+    while (candidates.size() != 0 || !_scratch->pool().empty())
+    {
+        _index->iterate_to_fixed_point(_scratch, _L, no_init_ids, false, no_filters, true, true);
+        const uint32_t location = candidates[0].id;
+        {
+            std::shared_lock<std::shared_timed_mutex> tag_lock(_index->_tag_lock);
+            if (location < _index->_max_points && _index->_location_to_tag.contains(location))
+            {
+                _current_location = location;
+                return;
+            }
+        }
+        candidates.pop();
+    }
+}
+
 // Initialize an index with metric m, load the data of type T with filename
 // (bin), and initialize max_points
 template <typename T, typename TagT, typename LabelT>
@@ -806,7 +888,7 @@ bool Index<T, TagT, LabelT>::detect_common_filters(uint32_t point_id, bool searc
 template <typename T, typename TagT, typename LabelT>
 std::pair<uint32_t, uint32_t> Index<T, TagT, LabelT>::iterate_to_fixed_point(
     InMemQueryScratch<T> *scratch, const uint32_t Lsize, const std::vector<uint32_t> &init_ids, bool use_filter,
-    const std::vector<LabelT> &filter_labels, bool search_invocation)
+    const std::vector<LabelT> &filter_labels, bool search_invocation, bool resumable)
 {
     std::vector<Neighbor> &expanded_nodes = scratch->pool();
     NeighborPriorityQueue &best_L_nodes = scratch->best_l_nodes();
@@ -815,22 +897,65 @@ std::pair<uint32_t, uint32_t> Index<T, TagT, LabelT>::iterate_to_fixed_point(
     boost::dynamic_bitset<> &inserted_into_pool_bs = scratch->inserted_into_pool_bs();
     std::vector<uint32_t> &id_scratch = scratch->id_scratch();
     std::vector<float> &dist_scratch = scratch->dist_scratch();
-    assert(id_scratch.size() == 0);
 
     T *aligned_query = scratch->aligned_query();
 
-    float *pq_dists = nullptr;
-
-    _pq_data_store->preprocess_query(aligned_query, scratch);
-
-    if (expanded_nodes.size() > 0 || id_scratch.size() > 0)
+    if (!resumable && (!expanded_nodes.empty() || !id_scratch.empty()))
     {
         throw ANNException("ERROR: Clear scratch space before passing.", -1, __FUNCSIG__, __FILE__, __LINE__);
+    }
+    if (resumable && !search_invocation)
+    {
+        throw ANNException("ERROR: Resumable traversal requires search_invocation=true.", -1, __FUNCSIG__, __FILE__, __LINE__);
+    }
+    if (!resumable || !init_ids.empty())
+        _pq_data_store->preprocess_query(aligned_query, scratch);
+
+    // Frozen points move when the index grows. Keep their IDs stable in this
+    // iterator's scratch by numbering them from the top of the ID range.
+    constexpr auto max_id = std::numeric_limits<uint32_t>::max();
+    const auto candidate_id = [&](uint32_t location) {
+        return resumable && location >= _max_points
+                   ? max_id - static_cast<uint32_t>(location - _max_points)
+                   : location;
+    };
+    const auto node_location = [&](uint32_t id) {
+        return resumable && max_id - id < _num_frozen_pts
+                   ? static_cast<uint32_t>(_max_points + (max_id - id))
+                   : id;
+    };
+
+    const auto has_lower_priority = [](const Neighbor &a, const Neighbor &b) { return b < a; };
+    const auto defer_candidate = [&](const Neighbor &candidate) {
+        expanded_nodes.push_back(candidate);
+        std::push_heap(expanded_nodes.begin(), expanded_nodes.end(), has_lower_priority);
+    };
+    const auto insert_candidate = [&](Neighbor candidate) {
+        if (resumable && best_L_nodes.size() == Lsize)
+        {
+            const auto &last = best_L_nodes[Lsize - 1];
+            if (!(candidate < last))
+            {
+                defer_candidate(candidate);
+                return;
+            }
+            defer_candidate(last);
+        }
+        best_L_nodes.insert(candidate);
+    };
+    if (resumable)
+    {
+        while (best_L_nodes.size() < Lsize && !expanded_nodes.empty())
+        {
+            std::pop_heap(expanded_nodes.begin(), expanded_nodes.end(), has_lower_priority);
+            best_L_nodes.insert(expanded_nodes.back());
+            expanded_nodes.pop_back();
+        }
     }
 
     // Decide whether to use bitset or robin set to mark visited nodes
     auto total_num_points = _max_points + _num_frozen_pts;
-    bool fast_iterate = total_num_points <= MAX_POINTS_FOR_USING_BITSET;
+    bool fast_iterate = !resumable && total_num_points <= MAX_POINTS_FOR_USING_BITSET;
 
     if (fast_iterate)
     {
@@ -844,13 +969,13 @@ std::pair<uint32_t, uint32_t> Index<T, TagT, LabelT>::iterate_to_fixed_point(
     }
 
     // Lambda to determine if a node has been visited
-    auto is_not_visited = [this, fast_iterate, &inserted_into_pool_bs, &inserted_into_pool_rs](const uint32_t id) {
+    auto is_not_visited = [fast_iterate, &inserted_into_pool_bs, &inserted_into_pool_rs](const uint32_t id) {
         return fast_iterate ? inserted_into_pool_bs[id] == 0
                             : inserted_into_pool_rs.find(id) == inserted_into_pool_rs.end();
     };
 
     // Lambda to batch compute query<-> node distances in PQ space
-    auto compute_dists = [this, scratch, pq_dists](const std::vector<uint32_t> &ids, std::vector<float> &dists_out) {
+    auto compute_dists = [this, scratch](const std::vector<uint32_t> &ids, std::vector<float> &dists_out) {
         _pq_data_store->get_distance(scratch->aligned_query(), ids, dists_out, scratch);
     };
 
@@ -870,7 +995,8 @@ std::pair<uint32_t, uint32_t> Index<T, TagT, LabelT>::iterate_to_fixed_point(
                 continue;
         }
 
-        if (is_not_visited(id))
+        const auto key = candidate_id(id);
+        if (is_not_visited(key))
         {
             if (fast_iterate)
             {
@@ -878,7 +1004,7 @@ std::pair<uint32_t, uint32_t> Index<T, TagT, LabelT>::iterate_to_fixed_point(
             }
             else
             {
-                inserted_into_pool_rs.insert(id);
+                inserted_into_pool_rs.insert(key);
             }
 
             float distance;
@@ -887,8 +1013,7 @@ std::pair<uint32_t, uint32_t> Index<T, TagT, LabelT>::iterate_to_fixed_point(
             _pq_data_store->get_distance(aligned_query, ids, 1, distances, scratch);
             distance = distances[0];
 
-            Neighbor nn = Neighbor(id, distance);
-            best_L_nodes.insert(nn);
+            insert_candidate(Neighbor(key, distance));
         }
     }
 
@@ -898,7 +1023,7 @@ std::pair<uint32_t, uint32_t> Index<T, TagT, LabelT>::iterate_to_fixed_point(
     while (best_L_nodes.has_unexpanded_node())
     {
         auto nbr = best_L_nodes.closest_unexpanded();
-        auto n = nbr.id;
+        auto n = node_location(nbr.id);
 
         // Add node to expanded nodes to create pool for prune later
         if (!search_invocation)
@@ -935,10 +1060,8 @@ std::pair<uint32_t, uint32_t> Index<T, TagT, LabelT>::iterate_to_fixed_point(
                         continue;
                 }
 
-                if (is_not_visited(id))
-                {
+                if (is_not_visited(candidate_id(id)))
                     id_scratch.push_back(id);
-                }
             }
         }
         else
@@ -957,10 +1080,8 @@ std::pair<uint32_t, uint32_t> Index<T, TagT, LabelT>::iterate_to_fixed_point(
                         continue;
                 }
 
-                if (is_not_visited(id))
-                {
+                if (is_not_visited(candidate_id(id)))
                     id_scratch.push_back(id);
-                }
             }
         }
 
@@ -968,13 +1089,9 @@ std::pair<uint32_t, uint32_t> Index<T, TagT, LabelT>::iterate_to_fixed_point(
         for (auto id : id_scratch)
         {
             if (fast_iterate)
-            {
                 inserted_into_pool_bs[id] = 1;
-            }
             else
-            {
-                inserted_into_pool_rs.insert(id);
-            }
+                inserted_into_pool_rs.insert(candidate_id(id));
         }
 
         assert(dist_scratch.capacity() >= id_scratch.size());
@@ -984,7 +1101,7 @@ std::pair<uint32_t, uint32_t> Index<T, TagT, LabelT>::iterate_to_fixed_point(
         // Insert <id, dist> pairs into the pool of candidates
         for (size_t m = 0; m < id_scratch.size(); ++m)
         {
-            best_L_nodes.insert(Neighbor(id_scratch[m], dist_scratch[m]));
+            insert_candidate(Neighbor(candidate_id(id_scratch[m]), dist_scratch[m]));
         }
     }
     return std::make_pair(hops, cmps);

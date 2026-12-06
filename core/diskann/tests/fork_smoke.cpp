@@ -43,6 +43,22 @@ int main() {
             return 1;
         }
 
+        {
+            std::array<bool, 16> seen{};
+            size_t count = 0;
+            for (index_t::Iterator it(index, data.data(), 1); it.has_value(); ++it) {
+                const auto tag = *it;
+                if (tag == 0 || tag > seen.size() || seen[tag - 1]) {
+                    return 8;
+                }
+                seen[tag - 1] = true;
+                ++count;
+            }
+            if (count <= 1) {
+                return 9;
+            }
+        }
+
         const std::array<float, 8> inserted{1000.0f, 1.0f};
         if (index.insert_point(inserted.data(), 100) != 0 ||
             index.get_max_points() <= 16 || !contains(index, inserted, 100)) {

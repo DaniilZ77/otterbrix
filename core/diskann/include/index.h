@@ -3,6 +3,9 @@
 
 #pragma once
 
+#include <optional>
+#include <vector>
+
 #include "common_includes.h"
 
 #ifdef EXEC_ENV_OLS
@@ -53,6 +56,24 @@ template <typename T, typename TagT = uint32_t, typename LabelT = uint32_t> clas
      **************************************************************************/
 
   public:
+    class Iterator
+    {
+      public:
+        explicit Iterator(Index<T, TagT, LabelT> &index, const T *query, const uint32_t L);
+        bool has_value() const;
+        TagT operator*() const;
+        Iterator &operator++();
+
+      private:
+        void find_next();
+
+        Index *_index;
+        ScratchStoreManager<InMemQueryScratch<T>> _scratch_manager;
+        InMemQueryScratch<T> *_scratch;
+        const uint32_t _L;
+        std::optional<uint32_t> _current_location;
+    };
+
     // Constructor for Bulk operations and for creating the index object solely
     // for loading a prexisting index.
     DISKANN_DLLEXPORT Index(const IndexConfig &index_config, std::shared_ptr<AbstractDataStore<T>> data_store,
@@ -269,7 +290,8 @@ template <typename T, typename TagT = uint32_t, typename LabelT = uint32_t> clas
     // The query to use is placed in scratch->aligned_query
     std::pair<uint32_t, uint32_t> iterate_to_fixed_point(InMemQueryScratch<T> *scratch, const uint32_t Lindex,
                                                          const std::vector<uint32_t> &init_ids, bool use_filter,
-                                                         const std::vector<LabelT> &filters, bool search_invocation);
+                                                         const std::vector<LabelT> &filters, bool search_invocation,
+                                                         bool resumable = false);
 
     void search_for_point_and_prune(int location, uint32_t Lindex, std::vector<uint32_t> &pruned_list,
                                     InMemQueryScratch<T> *scratch, bool use_filter = false,

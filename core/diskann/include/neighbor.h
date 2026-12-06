@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <cassert>
 #include <cstddef>
 #include <mutex>
 #include <vector>
@@ -82,7 +83,7 @@ class NeighborPriorityQueue
         {
             std::memmove(&_data[lo + 1], &_data[lo], (_size - lo) * sizeof(Neighbor));
         }
-        _data[lo] = {nbr.id, nbr.distance};
+        _data[lo] = nbr;
         if (_size < _capacity)
         {
             _size++;
@@ -91,6 +92,22 @@ class NeighborPriorityQueue
         {
             _cur = lo;
         }
+        while (_cur < _size && _data[_cur].expanded)
+        {
+            ++_cur;
+        }
+    }
+
+    // Remove the first candidate while keeping the expansion cursor valid.
+    void pop()
+    {
+        assert(_size > 0);
+        --_size;
+        std::memmove(_data.data(), _data.data() + 1, _size * sizeof(Neighbor));
+        if (_cur > 0)
+            --_cur;
+        while (_cur < _size && _data[_cur].expanded)
+            ++_cur;
     }
 
     Neighbor closest_unexpanded()
